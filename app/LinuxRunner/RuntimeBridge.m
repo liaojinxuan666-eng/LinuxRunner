@@ -2216,12 +2216,13 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
 
 + (NSDictionary<NSString *, NSNumber *> *)jitTuningOptions {
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL lowRAM = NSProcessInfo.processInfo.physicalMemory <= 4500000000ULL;
     BOOL (^flag)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL def) {
         id v = [d objectForKey:[LRJITTuningPrefix stringByAppendingString:k]];
         return v ? [v boolValue] : def;
     };
     return @{
-        @"pic": @(flag(@"pic", YES)),
+        @"pic": @(flag(@"pic", !lowRAM)),
         @"simd": @(flag(@"simd", YES)),
         @"loop": @(flag(@"loop", YES)),
         @"link": @(flag(@"link", YES)),
@@ -2237,11 +2238,16 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
 
 + (void)applyJITTuningEnvironment {
     NSDictionary<NSString *, NSNumber *> *opts = [self jitTuningOptions];
+    BOOL lowRAM = NSProcessInfo.processInfo.physicalMemory <= 4500000000ULL;
     setenv("ISH_JIT_PIC", [opts[@"pic"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_SIMD", [opts[@"simd"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_LOOP", [opts[@"loop"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_LINK", [opts[@"link"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_PIN", [opts[@"pin"] boolValue] ? "1" : "0", 1);
+    // Keep asbestos per-process translation cache bounded on 4 GB iPhones so
+    // desktop sessions (KDE Plasma / Xorg) do not exhaust memory when JIT is on.
+    setenv("ISH_CODE_CAP_MB", lowRAM ? "48" : "96", 0);
+    setenv("ISH_CODE_IDLE_FLUSH_S", lowRAM ? "12" : "20", 0);
 }
 
 static NSString *LRCanonicalLinuxPath(NSString *rawPath) {

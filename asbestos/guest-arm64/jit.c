@@ -30,6 +30,9 @@ static void sys_icache_invalidate(void *start, size_t bytes) {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <sys/ucontext.h>
 #include "platform/host_context_aarch64.h"
 #include "asbestos/guest-arm64/jit.h"
@@ -96,7 +99,25 @@ static _Atomic uint64_t st_find_ticks;   // jit_ticks() spent in aot_lookup()
 // - Dual mapping (iOS, or ISH_JIT_DUALMAP=1 on macOS): a second, writable
 //   view of the same pages; the executable view is never writable.
 
-#define REGION_SIZE (120u << 20)
+static size_t jit_region_size(void) {
+    static size_t cached = 0;
+    if (cached) return cached;
+    size_t sz = (120u << 20);
+#if defined(__APPLE__) && !TARGET_OS_OSX
+    uint64_t phys_mem = 0;
+    size_t len = sizeof(phys_mem);
+    if (sysctlbyname("hw.memsize", &phys_mem, &len, NULL, 0) == 0 && phys_mem > 0) {
+        if (phys_mem <= 4500000000ULL) {
+            sz = (32u << 20);  // 32 MB on <= 4 GB iPhones (prevents OOM under desktop + JIT)
+        } else if (phys_mem <= 6500000000ULL) {
+            sz = (64u << 20);  // 64 MB on 6 GB devices
+        }
+    }
+#endif
+    cached = sz;
+    return cached;
+}
+#define REGION_SIZE (jit_region_size())
 static uint8_t *region;   // executable view
 static intptr_t rw_delta; // writable view - executable view
 static bool dual_map;
@@ -267,7 +288,7 @@ int jit_ios_acquire(bool txm, char *detail, size_t size) {
     }
     if (!ios_region_verify()) { snprintf(detail, size, "generated code did not run correctly"); return -1; }
     atomic_store(&ios_region_ready, true);
-    snprintf(detail, size, "%s, %u MB code region", txm ? "TXM prepared region" : "dual mapping", REGION_SIZE >> 20);
+    snprintf(detail, size, "%s, %zu MB code region", txm ? "TXM prepared region" : "dual mapping", REGION_SIZE >> 20);
     return 0;
 }
 #endif
