@@ -216,19 +216,45 @@ private final class ArchCancellation: @unchecked Sendable {
     private var cancellation = ArchCancellation()
     func cancel() { cancellation.cancel(); operation?.cancel() }
 
+    private static let downloadSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 600
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
+
     private static func fetch(_ path: String, to destination: URL) async throws {
         var lastError = "no mirror reachable"
         for mirror in mirrors {
             guard let url = URL(string: mirror + "/" + path) else { continue }
-            do {
-                let (download, response) = try await URLSession.shared.download(from: url)
-                defer { try? FileManager.default.removeItem(at: download) }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                guard status == 200 else { lastError = "HTTP \(status) from \(url.host ?? mirror)"; continue }
-                try? FileManager.default.removeItem(at: destination)
-                try FileManager.default.moveItem(at: download, to: destination)
-                return
-            } catch { lastError = error.localizedDescription }
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+                do {
+                    let (download, response) = try await downloadSession.download(from: url)
+                    defer { try? FileManager.default.removeItem(at: download) }
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    if status == 404 || status == 403 {
+                        lastError = "HTTP \(status) from \(url.host ?? mirror)"
+                        break
+                    }
+                    guard status == 200 else {
+                        lastError = "HTTP \(status) from \(url.host ?? mirror)"
+                        if attempt == 0 { try await Task.sleep(nanoseconds: 600_000_000) }
+                        continue
+                    }
+                    try? FileManager.default.removeItem(at: destination)
+                    try FileManager.default.moveItem(at: download, to: destination)
+                    return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    lastError = error.localizedDescription
+                    if attempt == 0 { try await Task.sleep(nanoseconds: 600_000_000) }
+                }
+            }
         }
         throw ArchInstallError.failure("Download failed for \(path): \(lastError)")
     }

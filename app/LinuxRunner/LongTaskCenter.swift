@@ -81,6 +81,7 @@ import BackgroundTasks
         let token = UUID().uuidString.lowercased()
         entries.insert(Entry(id: token, title: title, detail: detail, fraction: nil, state: .running, started: Date()), at: 0)
         if entries.count > 20 { entries.removeLast(entries.count - 20) }
+        BackgroundRunner.shared.beginTaskBoost()
         let assertion = UIApplication.shared.beginBackgroundTask(withName: "LinuxRunner: " + title) { [weak self] in
             Task { @MainActor in self?.assertionExpired(token) }
         }
@@ -115,6 +116,7 @@ import BackgroundTasks
             task.setTaskCompleted(success: success)
         }
         #endif
+        BackgroundRunner.shared.endTaskBoost()
         if let assertion = assertions.removeValue(forKey: token) { UIApplication.shared.endBackgroundTask(assertion) }
         if UIApplication.shared.applicationState != .active { notify(title: entries[index].title, body: message, success: success) }
         LRRuntimeBridge.logCategory("BACKGROUND", event: "task end title=\(entries[index].title) success=\(success)")
@@ -338,6 +340,23 @@ struct InstallScreensaverView: View {
 
     /// Call at launch: resumes the session when the user left it enabled.
     @objc func restore() { if enabled { start() } }
+
+    /// Temporarily keeps iOS from suspending active installs/downloads when the
+    /// user has already granted Location permission, without altering their saved preference.
+    private var activeTaskBoosts = 0
+    func beginTaskBoost() {
+        activeTaskBoosts += 1
+        let auth = manager.authorizationStatus
+        if !enabled && (auth == .authorizedWhenInUse || auth == .authorizedAlways) {
+            start()
+        }
+    }
+    func endTaskBoost() {
+        activeTaskBoosts = max(0, activeTaskBoosts - 1)
+        if activeTaskBoosts == 0 && !enabled {
+            stop()
+        }
+    }
 
     private func start() {
         switch manager.authorizationStatus {

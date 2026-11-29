@@ -234,6 +234,8 @@ function installBridgeExports() {
 
     window.exports.setFocused = (focus) => {
         terminalElement.classList.toggle('terminal-focused', !!focus);
+        if (focus)
+            forceFullRepaint();
     };
 
     window.exports.scrollToBottom = () => {
@@ -432,7 +434,11 @@ function fitTerminal() {
     const cols = Math.max(2, Math.floor(width / metrics.width));
     const rows = Math.max(1, Math.floor(height / metrics.height));
     if (cols != term.cols || rows != term.rows) {
+        const wasAtBottom = (term.getViewportY?.() || 0) <= 1;
         term.resize(cols, rows);
+        if (wasAtBottom)
+            term.scrollToBottom();
+        forceFullRepaint();
         native.resize();
         scheduleScrollSync();
     }

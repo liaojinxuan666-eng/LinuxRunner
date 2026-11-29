@@ -60,8 +60,9 @@ enum FedoraImageDownload {
         let fm = FileManager.default
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        configuration.timeoutIntervalForRequest = 30
-        configuration.timeoutIntervalForResource = 120
+        configuration.waitsForConnectivity = true
+        configuration.timeoutIntervalForRequest = 45
+        configuration.timeoutIntervalForResource = 600
         let session = URLSession(configuration: configuration)
         defer { session.finishTasksAndInvalidate() }
 

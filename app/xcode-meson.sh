@@ -5,7 +5,7 @@ jit_emit=false
 # JIT-capable app variant (LINUXRUNNER_JIT=YES): the translator is compiled in
 # but only runs once iOS grants executable memory; the default build stays
 # interpreter-only because the JIT build's gadgets are slower when it is off.
-if [[ $# -eq 0 && ${LINUXRUNNER_JIT:-NO} == YES ]]; then
+if [[ $# -eq 0 && ${FORCE_INTERPRETER_ONLY:-NO} != YES ]]; then
     jit=true
     jit_emit=true
 fi

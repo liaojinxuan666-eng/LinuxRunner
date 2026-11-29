@@ -310,8 +310,17 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)setTerminalFocused:(BOOL)terminalFocused {
     _terminalFocused = terminalFocused;
+    if (!self.terminal.loaded)
+        return;
     NSString *script = terminalFocused ? @"exports.setFocused(true)" : @"exports.setFocused(false)";
     [self.terminal.webView evaluateJavaScript:script completionHandler:nil];
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window != nil) {
+        [self syncTerminalRenderFocus];
+    }
 }
 
 - (BOOL)becomeFirstResponder {
@@ -377,6 +386,7 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
         if (!isfinite(newHeight) || newHeight < 0)
             return;
         self.updatingTerminalScroll = YES;
+        self.lastSentScrollY = -1;
         self.scrollbarView.contentSize = CGSizeMake(0, newHeight);
         self.updatingTerminalScroll = NO;
     } else if ([message.name isEqualToString:@"newScrollTop"]) {
@@ -405,7 +415,9 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
     if (self.updatingTerminalScroll)
         return;
     CGFloat offsetY = scrollView.contentOffset.y;
-    if (self.lastSentScrollY >= 0 && fabs(offsetY - self.lastSentScrollY) < 2.0)
+    CGFloat maxOffsetY = MAX(0, scrollView.contentSize.height - scrollView.bounds.size.height);
+    BOOL atBoundary = (offsetY <= 1.0) || (offsetY >= maxOffsetY - 2.0);
+    if (!atBoundary && self.lastSentScrollY >= 0 && fabs(offsetY - self.lastSentScrollY) < 2.0)
         return;
     self.lastSentScrollY = offsetY;
     [self.terminal.webView callAsyncJavaScript:@"if (window.exports && window.exports.newScrollTop) { window.exports.newScrollTop(y); }"

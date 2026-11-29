@@ -687,6 +687,17 @@ void NetworkReachabilityCallback(SCNetworkReachabilityRef target, SCNetworkReach
         NSLog(@"APP_SHUTDOWN: exiting after background transition");
         exit(0);
     }
+#ifdef LINUXRUNNER
+    if ([LRRuntimeBridge isRunning]) {
+        __block UIBackgroundTaskIdentifier graceTask = UIBackgroundTaskInvalid;
+        graceTask = [application beginBackgroundTaskWithName:@"LinuxRunnerBackgroundGrace" expirationHandler:^{
+            if (graceTask != UIBackgroundTaskInvalid) {
+                [application endBackgroundTask:graceTask];
+                graceTask = UIBackgroundTaskInvalid;
+            }
+        }];
+    }
+#endif
 }
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {

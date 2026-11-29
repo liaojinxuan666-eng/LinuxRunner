@@ -153,6 +153,8 @@
             return;
         resizeFrame = requestAnimationFrame(() => {
             resizeFrame = null;
+            const buf = term.buffer?.active;
+            const wasAtBottom = !buf || buf.viewportY >= buf.baseY - 1;
             fitAddon.fit();
             // The glyph atlas is built for the pixel density seen when the
             // terminal opened (1x while the web view was still offscreen);
@@ -161,7 +163,17 @@
             if (window.devicePixelRatio !== fitTerminal.atlasRatio) {
                 fitTerminal.atlasRatio = window.devicePixelRatio;
                 term.clearTextureAtlas?.();
-                term.refresh(0, term.rows - 1);
+            }
+            // CanvasAddon clears its backing store when dimensions change (e.g.
+            // dismissing/showing the iOS keyboard); keep bottom lock and force a
+            // full repaint + cursor refresh so the cursor never vanishes.
+            if (wasAtBottom) {
+                term.scrollToBottom();
+            }
+            if (xtermAppActive !== false) {
+                ensureCursorVisible(true);
+            } else {
+                term.refresh(0, Math.max(0, term.rows - 1));
             }
             native.resize();
             scheduleScrollSync();
@@ -183,6 +195,18 @@
     window.exports = {
         write(data) {
             const bytes = typeof data === 'string' ? latin1StringToBytes(data) : new Uint8Array(data);
+            term.write(bytes, scheduleScrollSync);
+            if (bytes.includes(0x1b))
+                syncApplicationCursor();
+        },
+        writeBase64(b64) {
+            if (!b64)
+                return;
+            const binary = atob(b64);
+            const len = binary.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++)
+                bytes[i] = binary.charCodeAt(i);
             term.write(bytes, scheduleScrollSync);
             if (bytes.includes(0x1b))
                 syncApplicationCursor();
@@ -210,8 +234,12 @@
         selectAll() { term.selectAll(); },
         clearSelection() { selectionAnchor = null; term.clearSelection(); },
         setFocused(focused) {
-            terminalElement.classList.toggle('terminal-focused', !!focused);
-            setXtermAppActive(!!focused);
+            const active = !!focused;
+            terminalElement.classList.toggle('terminal-focused', active);
+            setXtermAppActive(active);
+            if (active) {
+                ensureCursorVisible(true);
+            }
         },
         scrollToBottom() {
             term.scrollToBottom();
@@ -356,11 +384,20 @@
         }
     }
 
-    function ensureCursorVisible() {
-        const coreService = term._core?.coreService;
+    function ensureCursorVisible(fullRefresh = false) {
+        const core = term._core;
+        const coreService = core?.coreService;
         if (coreService)
             coreService.isCursorInitialized = true;
-        term.refresh(term.buffer.active.cursorY, term.buffer.active.cursorY);
+        try {
+            core?._renderService?.handleFocus?.();
+        } catch (_) {}
+        if (fullRefresh) {
+            term.refresh(0, Math.max(0, term.rows - 1));
+        } else {
+            const cy = term.buffer?.active?.cursorY ?? 0;
+            term.refresh(cy, cy);
+        }
     }
 
     function scheduleScrollSync() {

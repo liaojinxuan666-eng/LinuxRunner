@@ -518,7 +518,9 @@ session_failed:
                          animations:^{
                              [self.view layoutIfNeeded];
                          }
-                         completion:nil];
+                         completion:^(BOOL finished) {
+                             [self.termView syncTerminalRenderFocus];
+                         }];
     }
 }
 

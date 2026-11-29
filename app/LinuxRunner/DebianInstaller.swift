@@ -59,8 +59,9 @@ private enum DebianMirrorResolver {
     static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.timeoutIntervalForRequest = 30
-        config.timeoutIntervalForResource = 180
+        config.waitsForConnectivity = true
+        config.timeoutIntervalForRequest = 45
+        config.timeoutIntervalForResource = 600
         config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config)
     }
