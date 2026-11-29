@@ -40,6 +40,7 @@ struct tty;
 // Use KVO on this
 @property (readonly) BOOL loaded;
 
+- (void)syncTerminalRenderFocus;
 @end
 
 extern struct tty_driver ios_console_driver;
