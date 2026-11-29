@@ -1,0 +1,74 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+      - 'revamp/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      jit:
+        description: 'Build JIT-capable variant (LINUXRUNNER_JIT=YES)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: build-ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-ipa:
+    name: Build Unsigned LinuxRunner IPA
+    runs-on: macos-15
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Select Xcode
+        run: |
+          XCODE_APP=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $XCODE_APP"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install build dependencies
+        run: |
+          brew install meson ninja cmake pkg-config
+
+      - name: Build unsigned IPA
+        env:
+          LINUXRUNNER_JIT: ${{ inputs.jit && 'YES' || 'NO' }}
+        run: |
+          chmod +x scripts/build-ipa.sh scripts/bootstrap-macos.sh app/xcode-meson.sh app/xcode-ninja.sh app/xcode-build-arm64.sh
+          bash scripts/build-ipa.sh --unsigned
+
+      - name: Upload LinuxRunner IPA
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxRunner-iOS-IPA
+          path: |
+            build/releases/LinuxRunner.ipa
+            build/releases/LinuxRunner.validation.json
+            build/releases/SIGNING-STATUS.txt
+          retention-days: 14
+
+      - name: Upload Archive Log on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinuxRunner-Archive-Log
+          path: build/releases/archive.log
+          if-no-files-found: ignore
+          retention-days: 7
