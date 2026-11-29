@@ -753,6 +753,7 @@ struct ManagerView: View {
                 NavigationLink(destination: AudioSettingsView()) { SettingsLabel("Audio", "speaker.wave.2.fill", .pink) }
             }
             Section("Graphics & Performance") {
+                NavigationLink(destination: ExecutionEngineView()) { SettingsLabel("Execution Engine / JIT", "bolt.fill", .yellow) }
                 NavigationLink(destination: GraphicsSettingsView()) { SettingsLabel("Graphics", "cpu.fill", .green) }
                 NavigationLink(destination: SystemResourcesView()) { SettingsLabel("CPU & Memory", "speedometer", .indigo) }
             }
@@ -855,6 +856,33 @@ struct ManagerView: View {
                 if !active { Text("Desktop, packages and users are available while this distribution is running.").font(.caption).foregroundColor(.secondary) }
             }
             Section {
+                Button {
+                    manager.busy = true
+                    let srcRoot = environment.rootfsName
+                    let template = environment
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        do {
+                            let newRoot = try LRRuntimeBridge.cloneDistributionRoot(srcRoot)
+                            var cloned = template
+                            cloned.id = UUID()
+                            cloned.name = "\(template.name) Snapshot"
+                            cloned.rootfsName = newRoot
+                            cloned.createdAt = Date()
+                            cloned.lastBootedAt = nil
+                            DispatchQueue.main.async {
+                                manager.acceptInstalled(cloned)
+                                manager.busy = false
+                                manager.error = "Snapshot created: \(cloned.name). Switch to it anytime from Distributions."
+                            }
+                        } catch {
+                            DispatchQueue.main.async {
+                                manager.busy = false
+                                manager.error = error.localizedDescription
+                            }
+                        }
+                    }
+                } label: { Label("Clone Snapshot (APFS Backup)", systemImage: "doc.on.doc") }
+                .disabled(manager.busy)
                 Button {
                     UserDefaults.standard.set(environment.distributionID ?? "alpine", forKey: "LinuxRunnerSetup.distribution")
                     UserDefaults.standard.set(environment.rootfsName, forKey: "LinuxRunnerSetup.root")
@@ -2282,8 +2310,31 @@ private struct DesktopPreferencesView: View {
 }
 private struct NetworkDiagnosticsView: View {
     @StateObject private var network = HostNetworkStatus()
+    @State private var proxyInfo = LRRuntimeBridge.iosSystemProxyInfo()
+    @State private var proxyStatus: String?
     var body: some View {
         List {
+            Section {
+                if proxyInfo.isEmpty {
+                    Text("No active iOS HTTP/SOCKS proxy detected (direct connection).").font(.footnote).foregroundColor(.secondary)
+                } else {
+                    if let http = proxyInfo["http"] { HStack { Text("HTTP"); Spacer(); Text(http).font(.caption.monospaced()).foregroundColor(.secondary) } }
+                    if let https = proxyInfo["https"] { HStack { Text("HTTPS"); Spacer(); Text(https).font(.caption.monospaced()).foregroundColor(.secondary) } }
+                    if let socks = proxyInfo["socks"] { HStack { Text("SOCKS5"); Spacer(); Text(socks).font(.caption.monospaced()).foregroundColor(.secondary) } }
+                }
+                Button("Sync iOS Proxy to Active Linux") {
+                    proxyInfo = LRRuntimeBridge.iosSystemProxyInfo()
+                    do {
+                        try LRRuntimeBridge.syncSystemProxy(LRRuntimeBridge.activeRootName())
+                        proxyStatus = proxyInfo.isEmpty ? "Cleared Linux proxy config (direct mode)." : "Synced to /etc/profile.d & APT."
+                    } catch {
+                        proxyStatus = error.localizedDescription
+                    }
+                }
+                if let proxyStatus {
+                    Text(proxyStatus).font(.caption).foregroundColor(.green)
+                }
+            } header: { Text("iOS System Proxy") } footer: { Text("Automatically synced on launch to /etc/profile.d/linuxrunner-proxy.sh and APT so curl, git, and apt inherit your iPhone proxy settings.") }
             Section {
                 HStack { Text("System path"); Spacer(); Text(network.status).foregroundStyle(.secondary) }
                 HStack { Text("Connection"); Spacer(); Text(network.connection).foregroundStyle(.secondary) }

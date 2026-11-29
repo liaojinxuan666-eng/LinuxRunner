@@ -2456,6 +2456,97 @@ static NSString *LRFormatModePermissions(mode_t m) {
     return ok;
 }
 
++ (NSDictionary<NSString *, NSString *> *)iosSystemProxyInfo {
+    NSMutableDictionary<NSString *, NSString *> *info = [NSMutableDictionary dictionary];
+    CFDictionaryRef cfSettings = CFNetworkCopySystemProxySettings();
+    if (!cfSettings) return info;
+    NSDictionary *settings = CFBridgingRelease(cfSettings);
+    if ([settings[(NSString *)kCFNetworkProxiesHTTPEnable] boolValue]) {
+        NSString *host = settings[(NSString *)kCFNetworkProxiesHTTPProxy];
+        NSNumber *port = settings[(NSString *)kCFNetworkProxiesHTTPPort];
+        if (host.length > 0 && port.intValue > 0) {
+            info[@"http"] = [NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+    }
+    if ([settings[@"HTTPSEnable"] boolValue]) {
+        NSString *host = settings[@"HTTPSProxy"];
+        NSNumber *port = settings[@"HTTPSPort"];
+        if (host.length > 0 && port.intValue > 0) {
+            info[@"https"] = [NSString stringWithFormat:@"http://%@:%d", host, port.intValue];
+        }
+    } else if (info[@"http"]) {
+        info[@"https"] = info[@"http"];
+    }
+    if ([settings[@"SOCKSEnable"] boolValue]) {
+        NSString *host = settings[@"SOCKSProxy"];
+        NSNumber *port = settings[@"SOCKSPort"];
+        if (host.length > 0 && port.intValue > 0) {
+            info[@"socks"] = [NSString stringWithFormat:@"socks5h://%@:%d", host, port.intValue];
+        }
+    }
+    return info;
+}
+
++ (BOOL)syncSystemProxy:(NSString *)root error:(NSError **)error {
+    if (!validRoot(root)) {
+        if (error) *error = lrError(EINVAL, @"Invalid Linux environment root.");
+        return NO;
+    }
+    NSURL *dataRoot = [[self rootURL:root] URLByAppendingPathComponent:@"data" isDirectory:YES];
+    NSURL *profileDir = [dataRoot URLByAppendingPathComponent:@"etc/profile.d" isDirectory:YES];
+    NSURL *profileFile = [profileDir URLByAppendingPathComponent:@"linuxrunner-proxy.sh"];
+    NSURL *aptConfDir = [dataRoot URLByAppendingPathComponent:@"etc/apt/apt.conf.d" isDirectory:YES];
+    NSURL *aptProxyFile = [aptConfDir URLByAppendingPathComponent:@"99linuxrunner-proxy"];
+
+    NSDictionary<NSString *, NSString *> *proxy = [self iosSystemProxyInfo];
+    NSString *http = proxy[@"http"];
+    NSString *https = proxy[@"https"] ?: http;
+    NSString *socks = proxy[@"socks"];
+
+    if (!http && !https && !socks) {
+        [NSFileManager.defaultManager removeItemAtURL:profileFile error:nil];
+        [NSFileManager.defaultManager removeItemAtURL:aptProxyFile error:nil];
+        return YES;
+    }
+
+    [NSFileManager.defaultManager createDirectoryAtURL:profileDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableString *sh = [NSMutableString stringWithString:@"# Auto-synced from iOS system proxy by LinuxRunner\n"];
+    if (http) [sh appendFormat:@"export http_proxy='%@' HTTP_PROXY='%@'\n", http, http];
+    if (https) [sh appendFormat:@"export https_proxy='%@' HTTPS_PROXY='%@'\n", https, https];
+    if (socks) [sh appendFormat:@"export all_proxy='%@' ALL_PROXY='%@'\n", socks, socks];
+    [sh appendString:@"export no_proxy='localhost,127.0.0.1,::1' NO_PROXY='localhost,127.0.0.1,::1'\n"];
+    if (![[sh dataUsingEncoding:NSUTF8StringEncoding] writeToURL:profileFile options:NSDataWritingAtomic error:error]) {
+        return NO;
+    }
+
+    if ([NSFileManager.defaultManager fileExistsAtPath:aptConfDir.path]) {
+        NSMutableString *apt = [NSMutableString string];
+        if (http) [apt appendFormat:@"Acquire::http::Proxy \"%@\";\n", http];
+        if (https) [apt appendFormat:@"Acquire::https::Proxy \"%@\";\n", https];
+        [[apt dataUsingEncoding:NSUTF8StringEncoding] writeToURL:aptProxyFile options:NSDataWritingAtomic error:nil];
+    }
+    return YES;
+}
+
++ (NSString *)cloneDistributionRoot:(NSString *)sourceRoot error:(NSError **)error {
+    if (!validRoot(sourceRoot)) {
+        if (error) *error = lrError(EINVAL, @"Invalid source distribution root.");
+        return nil;
+    }
+    NSURL *srcURL = [self rootURL:sourceRoot];
+    if (![NSFileManager.defaultManager fileExistsAtPath:srcURL.path]) {
+        if (error) *error = lrError(ENOENT, @"Source distribution files were not found.");
+        return nil;
+    }
+    NSString *newRoot = [NSUUID.UUID.UUIDString lowercaseString];
+    NSURL *dstURL = [self rootURL:newRoot];
+    if (![NSFileManager.defaultManager copyItemAtURL:srcURL toURL:dstURL error:error]) {
+        return nil;
+    }
+    [self logCategory:@"FS" event:[NSString stringWithFormat:@"cloned root %@ -> %@", sourceRoot, newRoot]];
+    return newRoot;
+}
+
 #if TARGET_OS_SIMULATOR
 #include "../../tests/linuxrunner/desktop_files_contract.inc"
 #endif

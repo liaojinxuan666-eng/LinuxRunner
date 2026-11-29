@@ -356,6 +356,7 @@ static int bootError;
         ;
 #ifdef LINUXRUNNER
     [LRRuntimeBridge applyJITTuningEnvironment];
+    [LRRuntimeBridge syncSystemProxy:[LRRuntimeBridge activeRootName] error:nil];
     LRBootEvent("guest init exec starting");
 #endif
     err = do_execve(command[0].UTF8String, command.count, argv, envp);

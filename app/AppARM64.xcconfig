@@ -18,7 +18,7 @@ SWIFT_OBJC_BRIDGING_HEADER = $(SRCROOT)/app/LinuxRunner/BridgingHeader.h
 // LINUXRUNNER_JIT=YES builds the JIT-capable variant (app/xcode-meson.sh);
 // the translator still runs only after iOS grants executable memory. ISH_JIT
 // must match the runtime library (it changes shared structure layouts).
-LINUXRUNNER_JIT = NO
+LINUXRUNNER_JIT = YES
 LINUXRUNNER_JIT_DEFINES_YES = LINUXRUNNER_JIT_BUILD=1 ISH_JIT=1
 // LINUXRUNNER_VIRGL=YES links the GPU acceleration dependencies built by
 // scripts/build-gpu-deps.sh (upstream virglrenderer, libepoxy, ANGLE/Metal,

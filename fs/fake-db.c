@@ -146,7 +146,7 @@ static int db_exec_oneshot(struct fakefs_db *fs, const char *sql) {
 // operation, so a generation counter invalidates every cached entry whenever
 // the database may have changed: a hit always equals what the database holds.
 // Entries are only used under fs->lock.
-#define FAKEFS_CACHE_SLOTS 8192
+#define FAKEFS_CACHE_SLOTS 16384
 #define FAKEFS_CACHE_PATH 240
 struct fakefs_path_cache_entry {
     uint64_t generation;   // 0: empty

@@ -220,6 +220,11 @@ void LRSetDatalessMaterialization(void);
 + (BOOL)deleteLinuxItem:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error;
 + (NSURL * _Nullable)exportLinuxFileForShare:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error;
 + (BOOL)importFile:(NSURL *)source toLinuxDirectory:(NSString *)linuxDir root:(NSString *)root error:(NSError **)error;
+// iOS system proxy detection & sync to Linux (/etc/profile.d + /etc/apt/apt.conf.d).
++ (NSDictionary<NSString *, NSString *> *)iosSystemProxyInfo;
++ (BOOL)syncSystemProxy:(NSString *)root error:(NSError **)error;
+// Instant APFS copy-on-write distribution snapshot clone.
++ (NSString * _Nullable)cloneDistributionRoot:(NSString *)sourceRoot error:(NSError **)error;
 @end
 
 /// Posted on the main queue during a support installation. userInfo: title,

@@ -44,7 +44,7 @@ args=("LINUXRUNNER_CMAKE=$cmake_path" -project iSH.xcodeproj -scheme LinuxRunner
 if [[ $diagnostic == YES ]]; then args+=(CODE_SIGN_ENTITLEMENTS=app/LinuxRunner/PrivateContainer.entitlements); fi
 # Optional variants (app/AppARM64.xcconfig): JIT-capable runtime, GPU device
 # (needs scripts/build-gpu-deps.sh iphoneos first). Both stay off until enabled in Settings.
-if [[ ${LINUXRUNNER_JIT:-NO} == YES ]]; then args+=(LINUXRUNNER_JIT=YES); fi
+if [[ ${LINUXRUNNER_JIT:-YES} == YES ]]; then args+=(LINUXRUNNER_JIT=YES); else args+=(LINUXRUNNER_JIT=NO); fi
 if [[ ${LINUXRUNNER_VIRGL:-NO} == YES ]]; then
     test -f build/gpu/iphoneos/lib/libangle.a || { echo "GPU dependencies missing: run scripts/build-gpu-deps.sh iphoneos" >&2; exit 1; }
     args+=(LINUXRUNNER_VIRGL=YES)
@@ -75,10 +75,19 @@ if [[ $mode == unsigned ]]; then
     # LiveContainer, AltSign/zsign-based tools) a well-formed code signature and
     # entitlements to work from; re-signing tools replace it. 1.0.0 shipped with
     # no signature at all.
-    python3 - "$staging/entitlements.plist" "${BUNDLE_ID:-dev.linuxrunner.app}" "$diagnostic" <<'PYADHOC'
+    python3 - "$staging/entitlements.plist" "${BUNDLE_ID:-dev.linuxrunner.app}" "$diagnostic" "${LINUXRUNNER_JIT:-YES}" <<'PYADHOC'
 import plistlib, sys
+ents = {} if sys.argv[3] == 'YES' else {'com.apple.security.application-groups': ['group.' + sys.argv[2]]}
+if sys.argv[4] == 'YES':
+    # TrollStore / ad-hoc native JIT entitlements (preserves direct MAP_JIT without StikDebug on TrollStore).
+    ents.update({
+        'get-task-allow': True,
+        'com.apple.security.cs.allow-jit': True,
+        'com.apple.security.cs.allow-unsigned-executable-memory': True,
+        'dynamic-codesigning': True,
+    })
 with open(sys.argv[1], 'wb') as out:
-    plistlib.dump({} if sys.argv[3] == 'YES' else {'com.apple.security.application-groups': ['group.' + sys.argv[2]]}, out)
+    plistlib.dump(ents, out)
 PYADHOC
     # Retain exactly the signed executable shipped in the IPA, so the archive
     # provenance check remains byte-for-byte strict after ad-hoc signing.
