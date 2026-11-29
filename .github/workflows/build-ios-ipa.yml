@@ -44,7 +44,11 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew install meson ninja cmake pkg-config
+          brew install meson ninja cmake pkg-config lld
+          LLD_BIN="$(brew --prefix lld)/bin"
+          echo "$LLD_BIN" >> "$GITHUB_PATH"
+          ln -sf "$LLD_BIN/ld.lld" /opt/homebrew/bin/ld.lld
+          "$LLD_BIN/ld.lld" --version
 
       - name: Build unsigned IPA
         env:
