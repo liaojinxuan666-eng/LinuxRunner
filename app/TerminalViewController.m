@@ -63,6 +63,8 @@
 @property BOOL ignoreKeyboardMotion;
 @property int runnerLaunchError;
 @property (nonatomic) BOOL hasExternalKeyboard;
+@property (nonatomic) NSTimer *arrowRepeatTimer;
+@property (nonatomic) UIImpactFeedbackGenerator *keyHaptic;
 
 @end
 
@@ -185,10 +187,16 @@
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [self.awakeTimer invalidate]; self.awakeTimer = nil;
+    [self.arrowRepeatTimer invalidate]; self.arrowRepeatTimer = nil;
     [self updateAwake:NO];
 }
 - (void)dealloc {
     [_awakeTimer invalidate];
+    [_arrowRepeatTimer invalidate];
+    @try {
+        [self.termView.controlKey removeObserver:self forKeyPath:@"selected"];
+        [self.termView.altKey removeObserver:self forKeyPath:@"selected"];
+    } @catch (NSException *exception) {}
     if (_holdsAwake) [LRRuntimeBridge endAwake:[NSString stringWithFormat:@"terminal-%p", (__bridge void *)self]];
 }
 #endif
@@ -418,6 +426,8 @@ session_failed:
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (object == [UserPreferences shared]) {
         [self _updateStyleFromPreferences:YES];
+    } else if ([keyPath isEqualToString:@"selected"] && [object isKindOfClass:UIButton.class]) {
+        [self _styleLatchButton:(UIButton *)object];
     } else {
         [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
     }
@@ -584,66 +594,218 @@ session_failed:
     self.barButtonWidth.constant = buttonWidth;
 }
 
-// LinuxRunner's terminal keys (replaces iSH's bar): the classic two rows,
-//   ESC  /  -  HOME  ^  END  PGUP  ~  clipboard
-//   TAB CTRL ALT  <   v   >  PGDN  |  hide
-// plain labels on black; Ctrl and Alt latch for the next key and turn blue.
+// Apple minimalist 44pt single-row frosted glass accessory bar:
+// Adapts automatically to Light/Dark appearance, provides light haptic feedback,
+// Cobalt-tinted Ctrl/Alt latch pills, long-press auto-repeat on arrows, and a
+// compact symbol & clipboard menu to preserve maximum terminal viewport height.
 - (UIView *)linuxKeyBar {
     static const void *key = &key;
     UIView *bar = objc_getAssociatedObject(self, key);
     if (bar) return bar;
-    bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 320, 92)];
-    bar.backgroundColor = UIColor.blackColor; bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    UIStackView *grid = [UIStackView new]; grid.axis = UILayoutConstraintAxisVertical; grid.distribution = UIStackViewDistributionFillEqually; grid.translatesAutoresizingMaskIntoConstraints = NO;
-    [bar addSubview:grid];
-    [NSLayoutConstraint activateConstraints:@[[grid.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:2], [grid.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-2], [grid.topAnchor constraintEqualToAnchor:bar.topAnchor constant:2], [grid.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-2]]];
-    NSArray *rows = @[@[@"ESC", @"/", @"-", @"HOME", @"↑", @"END", @"PGUP", @"~", @"CLIP"], @[@"TAB", @"CTRL", @"ALT", @"←", @"↓", @"→", @"PGDN", @"|", @"HIDE"]];
-    for (NSArray *row in rows) {
-        UIStackView *line = [UIStackView new]; line.distribution = UIStackViewDistributionFillEqually; [grid addArrangedSubview:line];
-        for (NSString *label in row) {
-            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
-            b.tintColor = UIColor.whiteColor; b.layer.cornerRadius = 8;
-            if ([label isEqualToString:@"CLIP"] || [label isEqualToString:@"HIDE"]) {
-                BOOL clip = [label isEqualToString:@"CLIP"];
-                [b setImage:[UIImage systemImageNamed:clip ? @"doc.on.clipboard" : @"keyboard.chevron.compact.down" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
-                b.accessibilityLabel = clip ? @"Clipboard" : @"Hide Keyboard";
-                if (clip) {
-                    __weak typeof(self) weak = self;
-                    b.menu = [UIMenu menuWithTitle:@"" children:@[
-                        [UIAction actionWithTitle:@"Paste" image:[UIImage systemImageNamed:@"doc.on.clipboard"] identifier:nil handler:^(UIAction *a) { [weak.termView paste:nil]; }],
-                        [UIAction actionWithTitle:@"Copy Selection" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a) { [weak.termView copy:nil]; }]]];
-                    b.showsMenuAsPrimaryAction = YES;
-                } else [b addTarget:self action:@selector(hideKeyboard:) forControlEvents:UIControlEventTouchUpInside];
-                [line addArrangedSubview:b]; continue;
-            }
-            [b setTitle:label forState:UIControlStateNormal];
-            b.titleLabel.font = [UIFont systemFontOfSize:label.length > 3 ? 13 : label.length > 2 ? 14 : 17 weight:UIFontWeightSemibold];
-            b.titleLabel.adjustsFontSizeToFitWidth = YES; b.titleLabel.minimumScaleFactor = 0.7;
-            [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-            [b setTitleColor:UIColor.systemBlueColor forState:UIControlStateSelected];
-            b.accessibilityIdentifier = [@"Term " stringByAppendingString:label];
-            [b addTarget:self action:@selector(linuxKey:) forControlEvents:UIControlEventTouchUpInside];
-            if ([label isEqualToString:@"CTRL"]) self.termView.controlKey = b;
-            if ([label isEqualToString:@"ALT"]) self.termView.altKey = b;
-            [line addArrangedSubview:b];
+
+    UIInputView *inputBar = [[UIInputView alloc] initWithFrame:CGRectMake(0, 0, 320, 44) inputViewStyle:UIInputViewStyleKeyboard];
+    inputBar.allowsSelfSizing = YES;
+    inputBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial]];
+    blurView.translatesAutoresizingMaskIntoConstraints = NO;
+    [inputBar addSubview:blurView];
+
+    UIView *hairline = [UIView new];
+    hairline.translatesAutoresizingMaskIntoConstraints = NO;
+    hairline.backgroundColor = UIColor.separatorColor;
+    [inputBar addSubview:hairline];
+
+    UIStackView *row = [UIStackView new];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.distribution = UIStackViewDistributionFillEqually;
+    row.spacing = 4;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [blurView.contentView addSubview:row];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [blurView.leadingAnchor constraintEqualToAnchor:inputBar.leadingAnchor],
+        [blurView.trailingAnchor constraintEqualToAnchor:inputBar.trailingAnchor],
+        [blurView.topAnchor constraintEqualToAnchor:inputBar.topAnchor],
+        [blurView.bottomAnchor constraintEqualToAnchor:inputBar.bottomAnchor],
+        [inputBar.heightAnchor constraintEqualToConstant:44],
+        [hairline.leadingAnchor constraintEqualToAnchor:inputBar.leadingAnchor],
+        [hairline.trailingAnchor constraintEqualToAnchor:inputBar.trailingAnchor],
+        [hairline.topAnchor constraintEqualToAnchor:inputBar.topAnchor],
+        [hairline.heightAnchor constraintEqualToConstant:0.5],
+        [row.leadingAnchor constraintEqualToAnchor:blurView.contentView.safeAreaLayoutGuide.leadingAnchor constant:6],
+        [row.trailingAnchor constraintEqualToAnchor:blurView.contentView.safeAreaLayoutGuide.trailingAnchor constant:-6],
+        [row.topAnchor constraintEqualToAnchor:blurView.contentView.topAnchor constant:5],
+        [row.bottomAnchor constraintEqualToAnchor:blurView.contentView.bottomAnchor constant:-5],
+    ]];
+
+    BOOL isPad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    NSArray<NSString *> *keys = isPad
+        ? @[@"ESC", @"TAB", @"CTRL", @"ALT", @"SYM", @"←", @"↑", @"↓", @"→", @"CLIP"]
+        : @[@"ESC", @"TAB", @"CTRL", @"ALT", @"SYM", @"←", @"↑", @"↓", @"→", @"CLIP", @"HIDE"];
+
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightMedium];
+    UIColor *pillBg = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.10]
+            : [UIColor colorWithWhite:0.0 alpha:0.06];
+    }];
+
+    for (NSString *label in keys) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tintColor = UIColor.labelColor;
+        b.backgroundColor = pillBg;
+        b.layer.cornerRadius = 8;
+        b.layer.cornerCurve = kCACornerCurveContinuous;
+        b.accessibilityIdentifier = [@"Term " stringByAppendingString:label];
+
+        if ([label isEqualToString:@"SYM"]) {
+            [b setTitle:@"/-~" forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+            [b setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
+            b.accessibilityLabel = @"Symbols and Navigation";
+            __weak typeof(self) weak = self;
+            UIMenu *symbolsMenu = [UIMenu menuWithTitle:@"" options:UIMenuOptionsDisplayInline children:@[
+                [UIAction actionWithTitle:@"/   Slash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"/"]; }],
+                [UIAction actionWithTitle:@"-   Dash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"-"]; }],
+                [UIAction actionWithTitle:@"~   Tilde" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"~"]; }],
+                [UIAction actionWithTitle:@"|   Pipe" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"|"]; }],
+                [UIAction actionWithTitle:@"\\   Backslash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"\\"]; }],
+            ]];
+            UIMenu *navMenu = [UIMenu menuWithTitle:@"" options:UIMenuOptionsDisplayInline children:@[
+                [UIAction actionWithTitle:@"Home" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[H"]; }],
+                [UIAction actionWithTitle:@"End" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[F"]; }],
+                [UIAction actionWithTitle:@"Page Up" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[5~"]; }],
+                [UIAction actionWithTitle:@"Page Down" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[6~"]; }],
+                [UIAction actionWithTitle:@"Ctrl + C (Interrupt)" image:[UIImage systemImageNamed:@"stop.circle"] identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@""]; }],
+            ]];
+            b.menu = [UIMenu menuWithTitle:@"" children:@[symbolsMenu, navMenu]];
+            b.showsMenuAsPrimaryAction = YES;
+            [row addArrangedSubview:b];
+            continue;
         }
+
+        if ([label isEqualToString:@"CLIP"] || [label isEqualToString:@"HIDE"]) {
+            BOOL clip = [label isEqualToString:@"CLIP"];
+            [b setImage:[UIImage systemImageNamed:clip ? @"doc.on.clipboard" : @"keyboard.chevron.compact.down" withConfiguration:symCfg] forState:UIControlStateNormal];
+            b.accessibilityLabel = clip ? @"Clipboard" : @"Hide Keyboard";
+            if (clip) {
+                __weak typeof(self) weak = self;
+                b.menu = [UIMenu menuWithTitle:@"" children:@[
+                    [UIAction actionWithTitle:@"Paste" image:[UIImage systemImageNamed:@"doc.on.clipboard"] identifier:nil handler:^(UIAction *a) { [weak.termView paste:nil]; }],
+                    [UIAction actionWithTitle:@"Copy Selection" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *a) { [weak.termView copy:nil]; }],
+                    [UIAction actionWithTitle:@"Select All" image:[UIImage systemImageNamed:@"selection.pin.in.out"] identifier:nil handler:^(UIAction *a) { [weak.termView selectAll:nil]; }],
+                    [UIAction actionWithTitle:@"Clear Scrollback" image:[UIImage systemImageNamed:@"trash"] identifier:nil handler:^(UIAction *a) { [weak.termView clearScrollback:nil]; }],
+                ]];
+                b.showsMenuAsPrimaryAction = YES;
+            } else {
+                [b addTarget:self action:@selector(hideKeyboard:) forControlEvents:UIControlEventTouchUpInside];
+            }
+            [row addArrangedSubview:b];
+            continue;
+        }
+
+        NSDictionary<NSString *, NSString *> *symbolMap = @{
+            @"ESC": @"escape",
+            @"TAB": @"arrow.right.to.line.alt",
+            @"CTRL": @"control",
+            @"ALT": @"option",
+            @"←": @"chevron.left",
+            @"↑": @"chevron.up",
+            @"↓": @"chevron.down",
+            @"→": @"chevron.right",
+        };
+        if (symbolMap[label]) {
+            [b setImage:[UIImage systemImageNamed:symbolMap[label] withConfiguration:symCfg] forState:UIControlStateNormal];
+            b.accessibilityLabel = label;
+            [b setTitle:@"" forState:UIControlStateNormal];
+        } else {
+            [b setTitle:label forState:UIControlStateNormal];
+            b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        }
+        objc_setAssociatedObject(b, "lrKeyLabel", label, OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [b addTarget:self action:@selector(linuxKey:) forControlEvents:UIControlEventTouchUpInside];
+
+        if ([label isEqualToString:@"CTRL"]) {
+            self.termView.controlKey = b;
+            [b addObserver:self forKeyPath:@"selected" options:NSKeyValueObservingOptionNew context:NULL];
+        } else if ([label isEqualToString:@"ALT"]) {
+            self.termView.altKey = b;
+            [b addObserver:self forKeyPath:@"selected" options:NSKeyValueObservingOptionNew context:NULL];
+        } else if ([@[@"←", @"↑", @"↓", @"→"] containsObject:label]) {
+            UILongPressGestureRecognizer *repeat = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(_handleArrowRepeat:)];
+            repeat.minimumPressDuration = 0.28;
+            [b addGestureRecognizer:repeat];
+        }
+        [row addArrangedSubview:b];
     }
-    objc_setAssociatedObject(self, key, bar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    return bar;
+
+    self.keyHaptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+    objc_setAssociatedObject(self, key, inputBar, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return inputBar;
 }
-- (void)linuxKey:(UIButton *)button {
-    NSString *label = [button titleForState:UIControlStateNormal];
-    if ([label isEqualToString:@"CTRL"] || [label isEqualToString:@"ALT"]) {
-        button.selected = !button.selected;   // blue label while latched; cleared after one key
-        return;
+
+- (void)_styleLatchButton:(UIButton *)button {
+    if (button.selected) {
+        button.backgroundColor = [UIColor colorWithRed:0.0 green:0.443 blue:0.890 alpha:1.0];
+        button.tintColor = UIColor.whiteColor;
+    } else {
+        button.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return tc.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1.0 alpha:0.10]
+                : [UIColor colorWithWhite:0.0 alpha:0.06];
+        }];
+        button.tintColor = UIColor.labelColor;
     }
-    NSDictionary *sequences = @{@"ESC": @"\x1b", @"TAB": @"\t", @"HOME": @"\x1b[H", @"END": @"\x1b[F", @"PGUP": @"\x1b[5~", @"PGDN": @"\x1b[6~"};
+}
+
+- (void)_sendAccessoryKey:(NSString *)text {
+    [self.keyHaptic impactOccurred];
+    [self pressKey:text];
+}
+
+- (void)_sendEscapeSequence:(NSString *)seq {
+    [self.keyHaptic impactOccurred];
+    [self.terminal sendInput:[seq dataUsingEncoding:NSUTF8StringEncoding]];
+}
+
+- (void)_handleArrowRepeat:(UILongPressGestureRecognizer *)gesture {
+    UIButton *button = (UIButton *)gesture.view;
+    NSString *label = objc_getAssociatedObject(button, "lrKeyLabel");
+    if (!label) return;
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        [self.arrowRepeatTimer invalidate];
+        __weak typeof(self) weak = self;
+        self.arrowRepeatTimer = [NSTimer scheduledTimerWithTimeInterval:0.075 repeats:YES block:^(NSTimer *timer) {
+            [weak _emitDirectionLabel:label];
+        }];
+    } else if (gesture.state == UIGestureRecognizerStateEnded ||
+               gesture.state == UIGestureRecognizerStateCancelled ||
+               gesture.state == UIGestureRecognizerStateFailed) {
+        [self.arrowRepeatTimer invalidate];
+        self.arrowRepeatTimer = nil;
+    }
+}
+
+- (void)_emitDirectionLabel:(NSString *)label {
     if ([label isEqualToString:@"↑"]) [self pressKey:[self.terminal arrow:'A']];
     else if ([label isEqualToString:@"↓"]) [self pressKey:[self.terminal arrow:'B']];
     else if ([label isEqualToString:@"←"]) [self pressKey:[self.terminal arrow:'D']];
     else if ([label isEqualToString:@"→"]) [self pressKey:[self.terminal arrow:'C']];
+}
+
+- (void)linuxKey:(UIButton *)button {
+    [self.keyHaptic impactOccurred];
+    NSString *label = objc_getAssociatedObject(button, "lrKeyLabel") ?: [button titleForState:UIControlStateNormal];
+    if ([label isEqualToString:@"CTRL"] || [label isEqualToString:@"ALT"]) {
+        button.selected = !button.selected;
+        [self _styleLatchButton:button];
+        return;
+    }
+    NSDictionary *sequences = @{@"ESC": @"", @"TAB": @"	", @"HOME": @"[H", @"END": @"[F", @"PGUP": @"[5~", @"PGDN": @"[6~"};
+    if ([@[@"↑", @"↓", @"←", @"→"] containsObject:label]) [self _emitDirectionLabel:label];
     else if (sequences[label]) [self.terminal sendInput:[sequences[label] dataUsingEncoding:NSUTF8StringEncoding]];
-    else [self pressKey:label];   // "/", "-", "~", "|": through Ctrl/Alt latches like typed text
+    else [self pressKey:label];
 }
 - (void)hideKeyboard:(id)sender { [self.termView resignFirstResponder]; }
 - (IBAction)pressEscape:(id)sender {

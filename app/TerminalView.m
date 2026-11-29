@@ -39,7 +39,10 @@ struct rowcol {
 @property ScrollbarView *scrollbarView;
 @property (nonatomic) BOOL terminalFocused;
 @property (nonatomic) BOOL updatingTerminalScroll;
+@property (nonatomic) CGFloat lastSentScrollY;
 @property UIEditMenuInteraction *terminalEditMenu API_AVAILABLE(ios(16.0));
+@property (nonatomic) UIVisualEffectView *imePreviewView;
+@property (nonatomic) UILabel *imePreviewLabel;
 
 @property (nullable) NSString *markedText;
 @property (nullable) NSString *selectedText;
@@ -78,14 +81,15 @@ static NSString *LRTerminalBackground(NSString *hex) {
     scrollbarView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     self.clipsToBounds = YES;
     [self addSubview:scrollbarView];
-#if USE_XTERM_RENDERER
     UILongPressGestureRecognizer *selectionGesture = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(selectTerminalText:)];
+    selectionGesture.minimumPressDuration = 0.35;
     [self addGestureRecognizer:selectionGesture];
     if (@available(iOS 16.0, *)) {
         self.terminalEditMenu = [[UIEditMenuInteraction alloc] initWithDelegate:self];
         [self addInteraction:self.terminalEditMenu];
     }
-#endif
+    self.lastSentScrollY = -1;
+    [self _setupIMEPreviewOverlay];
 
     UserPreferences *prefs = UserPreferences.shared;
     [prefs observe:@[@"capsLockMapping", @"optionMapping", @"backtickMapEscape", @"overrideControlSpace"]
@@ -113,6 +117,54 @@ static NSString *LRTerminalBackground(NSString *hex) {
                selector:@selector(applicationWillResignActive:)
                    name:UIApplicationWillResignActiveNotification
                  object:UIApplication.sharedApplication];
+}
+
+- (void)_setupIMEPreviewOverlay {
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
+    UIVisualEffectView *container = [[UIVisualEffectView alloc] initWithEffect:blur];
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    container.layer.cornerRadius = 10;
+    container.layer.cornerCurve = kCACornerCurveContinuous;
+    container.clipsToBounds = YES;
+    container.layer.borderWidth = 0.5;
+    container.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.28].CGColor;
+    container.hidden = YES;
+    container.userInteractionEnabled = NO;
+
+    UILabel *label = [UILabel new];
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    label.font = [UIFont monospacedSystemFontOfSize:14 weight:UIFontWeightMedium];
+    label.textColor = UIColor.labelColor;
+    label.numberOfLines = 1;
+    label.lineBreakMode = NSLineBreakByTruncatingHead;
+    [container.contentView addSubview:label];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:container.contentView.leadingAnchor constant:12],
+        [label.trailingAnchor constraintEqualToAnchor:container.contentView.trailingAnchor constant:-12],
+        [label.topAnchor constraintEqualToAnchor:container.contentView.topAnchor constant:6],
+        [label.bottomAnchor constraintEqualToAnchor:container.contentView.bottomAnchor constant:-6],
+    ]];
+
+    [self addSubview:container];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.leadingAnchor constraintEqualToAnchor:self.safeAreaLayoutGuide.leadingAnchor constant:12],
+        [container.trailingAnchor constraintLessThanOrEqualToAnchor:self.safeAreaLayoutGuide.trailingAnchor constant:-12],
+        [container.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-10],
+    ]];
+    self.imePreviewView = container;
+    self.imePreviewLabel = label;
+}
+
+- (void)_updateIMEPreview:(nullable NSString *)text {
+    if (text.length == 0) {
+        self.imePreviewView.hidden = YES;
+        self.imePreviewLabel.text = nil;
+        return;
+    }
+    self.imePreviewLabel.text = text;
+    self.imePreviewView.hidden = NO;
+    [self bringSubviewToFront:self.imePreviewView];
 }
 
 - (void)dealloc {
@@ -268,6 +320,7 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
     return [super becomeFirstResponder];
 }
 - (BOOL)resignFirstResponder {
+    [self _updateIMEPreview:nil];
     [self syncTerminalRenderFocus];
     return [super resignFirstResponder];
 }
@@ -351,7 +404,15 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
     // Terminal output updates the indicator, not the user's scroll position.
     if (self.updatingTerminalScroll)
         return;
-    [self.terminal.webView evaluateJavaScript:[NSString stringWithFormat:@"exports.newScrollTop(%f)", scrollView.contentOffset.y] completionHandler:nil];
+    CGFloat offsetY = scrollView.contentOffset.y;
+    if (self.lastSentScrollY >= 0 && fabs(offsetY - self.lastSentScrollY) < 2.0)
+        return;
+    self.lastSentScrollY = offsetY;
+    [self.terminal.webView callAsyncJavaScript:@"if (window.exports && window.exports.newScrollTop) { window.exports.newScrollTop(y); }"
+                                     arguments:@{@"y": @(offsetY)}
+                                       inFrame:nil
+                                inContentWorld:WKContentWorld.pageWorld
+                             completionHandler:nil];
 }
 
 - (void)setKeyboardAppearance:(UIKeyboardAppearance)keyboardAppearance {
@@ -376,6 +437,7 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)insertText:(NSString *)text {
     self.markedText = nil;
+    [self _updateIMEPreview:nil];
 
     if (self.controlKey.highlighted)
         self.controlKey.selected = YES;
@@ -419,10 +481,16 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 
 - (void)setMarkedText:(nullable NSString *)markedText selectedRange:(NSRange)selectedRange {
     self.markedText = markedText;
+    [self _updateIMEPreview:markedText];
 }
 
 - (void)unmarkText {
-    [self insertText:self.markedText];
+    NSString *committed = self.markedText;
+    self.markedText = nil;
+    [self _updateIMEPreview:nil];
+    if (committed.length > 0) {
+        [self insertText:committed];
+    }
 }
 
 - (UITextRange *)markedTextRange {
@@ -468,12 +536,12 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 }
 
 - (BOOL)canPerformAction:(SEL)action withSender:(id)sender {
-#if USE_XTERM_RENDERER
     if (action == @selector(copy:))
         return self.selectedText.length > 0;
     if (action == @selector(selectAll:))
         return self.terminal.loaded;
-#endif
+    if (action == @selector(paste:))
+        return UIPasteboard.generalPasteboard.hasStrings;
     return [super canPerformAction:action withSender:sender];
 }
 
@@ -486,6 +554,10 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
         return;
     CGPoint point = [gesture locationInView:self.terminal.webView];
     if (gesture.state == UIGestureRecognizerStateBegan || gesture.state == UIGestureRecognizerStateChanged) {
+        if (gesture.state == UIGestureRecognizerStateBegan) {
+            UIImpactFeedbackGenerator *haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+            [haptic impactOccurred];
+        }
         self.scrollbarView.scrollEnabled = NO;
         NSString *method = gesture.state == UIGestureRecognizerStateBegan ? @"beginSelection" : @"extendSelection";
         NSString *script = [NSString stringWithFormat:@"exports.%@(%f,%f)", method, point.x, point.y];
@@ -507,8 +579,9 @@ static NSString *const HANDLERS[] = {@"syncFocus", @"focus", @"newScrollHeight",
 - (UIMenu *)editMenuInteraction:(UIEditMenuInteraction *)interaction menuForConfiguration:(UIEditMenuConfiguration *)configuration suggestedActions:(NSArray<UIMenuElement *> *)suggestedActions API_AVAILABLE(ios(16.0)) {
     __weak TerminalView *view = self;
     UIAction *copy = [UIAction actionWithTitle:@"Copy" image:[UIImage systemImageNamed:@"doc.on.doc"] identifier:nil handler:^(UIAction *action) { [view copy:nil]; }];
-    UIAction *selectAll = [UIAction actionWithTitle:@"Select All" image:nil identifier:nil handler:^(UIAction *action) { [view selectAll:nil]; }];
-    return [UIMenu menuWithChildren:@[copy, selectAll]];
+    UIAction *paste = [UIAction actionWithTitle:@"Paste" image:[UIImage systemImageNamed:@"doc.on.clipboard"] identifier:nil handler:^(UIAction *action) { [view paste:nil]; }];
+    UIAction *selectAll = [UIAction actionWithTitle:@"Select All" image:[UIImage systemImageNamed:@"selection.pin.in.out"] identifier:nil handler:^(UIAction *action) { [view selectAll:nil]; }];
+    return [UIMenu menuWithChildren:@[copy, paste, selectAll]];
 }
 
 - (void)clearScrollback:(UIKeyCommand *)command {

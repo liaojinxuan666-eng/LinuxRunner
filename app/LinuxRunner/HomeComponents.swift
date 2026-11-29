@@ -1,6 +1,27 @@
 import SwiftUI
 import os
 
+// MARK: - Apple Minimalist Design Tokens
+
+enum LRDesign {
+    static let cobalt = Color(red: 0.0, green: 0.443, blue: 0.890)
+    static let outerRadius: CGFloat = 16
+    static let innerRadius: CGFloat = 10
+    static let hairline = Color.primary.opacity(0.07)
+}
+
+/// Uses NavigationStack on iOS 16+ with a clean NavigationView fallback for iOS 15.
+struct LRNavigationContainer<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if #available(iOS 16.0, *) {
+            NavigationStack { content() }
+        } else {
+            NavigationView { content() }.navigationViewStyle(.stack)
+        }
+    }
+}
+
 /// Compact desktop status for the Home header. "Ready" is reported only when
 /// the session says the desktop passed its readiness checks and painted a
 /// frame; a running X server alone is "Starting".
@@ -38,7 +59,7 @@ struct HomeStatus: View {
     }
 }
 
-/// Rounded-square app tile with a label underneath.
+/// Apple minimalist semantic tile: clean monochrome/tinted icon well on grouped surface.
 struct HomeTile: View {
     let title: String
     let symbol: String
@@ -46,44 +67,52 @@ struct HomeTile: View {
     var large = false
     var badge = false
     @Environment(\.horizontalSizeClass) private var sizeClass
+    private var tint: Color { colors.first ?? LRDesign.cobalt }
+
     var body: some View {
         if !large && sizeClass == .regular {
-            // iPad: the four small tiles become wide cards that fill the row
-            // instead of small icons separated by large gaps.
             HStack(spacing: 12) {
-                icon(size: 44)
-                Text(title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1).minimumScaleFactor(0.8)
+                icon(size: 38)
+                Text(title).font(.subheadline.weight(.medium)).foregroundColor(.primary).lineLimit(1).minimumScaleFactor(0.85)
                 Spacer(minLength: 0)
             }
             .padding(12).frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+            .background(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+            .overlay(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).strokeBorder(LRDesign.hairline, lineWidth: 0.5))
         } else if large {
             HStack(spacing: 12) {
-                icon(size: 46)
-                // Short titles stay on one line ("App Store"); longer ones use
-                // two ("CPU & Memory", "Task Manager") instead of truncating.
-                Text(title).font(.headline).foregroundColor(.primary).lineLimit(title.count > 10 ? 2 : 1).minimumScaleFactor(0.85)
+                icon(size: 40)
+                Text(title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(title.count > 10 ? 2 : 1).minimumScaleFactor(0.85)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundColor(Color(.tertiaryLabel))
             }
-            .padding(14).frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+            .padding(.horizontal, 14).padding(.vertical, 13).frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+            .overlay(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).strokeBorder(LRDesign.hairline, lineWidth: 0.5))
         } else {
-            VStack(spacing: 7) {
-                icon(size: 60)
-                Text(title).font(.caption.weight(.medium)).foregroundColor(.primary).lineLimit(1).minimumScaleFactor(0.8)
-            }.frame(maxWidth: .infinity)
+            VStack(spacing: 8) {
+                icon(size: 48)
+                Text(title).font(.caption.weight(.medium)).foregroundColor(.primary).lineLimit(1).minimumScaleFactor(0.85)
+            }
+            .padding(.vertical, 10).frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+            .overlay(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).strokeBorder(LRDesign.hairline, lineWidth: 0.5))
         }
     }
+
     private func icon(size: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
-            .fill(LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing))
+        RoundedRectangle(cornerRadius: LRDesign.innerRadius, style: .continuous)
+            .fill(tint.opacity(0.12))
             .frame(width: size, height: size)
-            .overlay(Image(systemName: symbol).font(.system(size: size * 0.42, weight: .semibold)).foregroundColor(.white))
+            .overlay(Image(systemName: symbol).font(.system(size: size * 0.44, weight: .semibold)).foregroundColor(tint))
             .overlay(alignment: .topTrailing) {
-                if badge { Circle().fill(Color.green).frame(width: 12, height: 12).overlay(Circle().stroke(Color(.systemBackground), lineWidth: 2)).offset(x: 3, y: -3) }
+                if badge {
+                    Circle().fill(Color.green).frame(width: 10, height: 10)
+                        .overlay(Circle().stroke(Color(.secondarySystemGroupedBackground), lineWidth: 2))
+                        .offset(x: 2, y: -2)
+                }
             }
-            .shadow(color: colors.last?.opacity(0.25) ?? .clear, radius: 6, y: 3)
     }
 }
 
@@ -147,7 +176,10 @@ struct HomeTasks: View {
 struct DesktopPreviewCard: View {
     let phase: HomeStatus.Phase
     let stateText: String
+    var primaryTitle: String? = nil
+    var isBusy: Bool = false
     var open: () -> Void
+    var openTerminal: (() -> Void)? = nil
     @State private var image: UIImage?
     @State private var generation: UInt64 = 0
     @State private var visible = false
@@ -176,7 +208,37 @@ struct DesktopPreviewCard: View {
                 }
             }
             .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .overlay(alignment: .bottom) {
+                if let primaryTitle {
+                    HStack(spacing: 10) {
+                        HStack(spacing: 7) {
+                            if isBusy { ProgressView().tint(.white).scaleEffect(0.8) }
+                            else { Image(systemName: phase == .off ? "power" : "desktopcomputer").font(.subheadline.weight(.semibold)) }
+                            Text(primaryTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity)
+                        .background(Capsule().fill(LRDesign.cobalt))
+
+                        if let openTerminal {
+                            Button(action: openTerminal) {
+                                Label("Terminal", systemImage: "terminal.fill")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundColor(.primary)
+                                    .padding(.horizontal, 14).padding(.vertical, 9)
+                                    .background(Capsule().fill(.regularMaterial))
+                            }
+                            .buttonStyle(HomeTileStyle())
+                            .accessibilityIdentifier("Terminal")
+                        }
+                    }
+                    .padding(10)
+                    .background(.ultraThinMaterial)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: LRDesign.outerRadius, style: .continuous).stroke(LRDesign.hairline, lineWidth: 0.75))
         }
         .buttonStyle(HomeTileStyle())
         .accessibilityLabel(phase == .ready || phase == .degraded ? "Live desktop preview. Opens the desktop." : "Desktop. \(stateText)")

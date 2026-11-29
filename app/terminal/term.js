@@ -40,15 +40,22 @@ let pendingResizeCommitTimeout;
 let pendingScrollSync = false;
 let lastNativeScrollHeight;
 let lastNativeScrollTop;
+let suppressNextScrollSync = false;
+let selectionAnchor = null;
 let oldProps = {};
-const resizeSettleDelayMs = 120;
+const resizeSettleDelayMs = 32;
 
 // Functions for native -> JS.  Define this immediately so early native calls
 // fail closed instead of throwing while the module/WASM is still loading.
 window.exports = {
     write() {},
+    writeBase64() {},
     getSize: () => [0, 0],
-    copy: () => false,
+    copy: () => '',
+    beginSelection() {},
+    extendSelection() {},
+    selectAll() {},
+    clearSelection() {},
     setFocused() {},
     scrollToBottom() {},
     newScrollTop() {},
@@ -118,6 +125,9 @@ window.addEventListener('load', async () => {
         term.onCursorMove(syncApplicationCursor);
 
         term.open(terminalElement);
+        term.selectionManager?.onSelectionChange?.(() => {
+            native.selectionChanged(term.getSelection() || '');
+        });
         disableWebTextInput();
         installBridgeExports();
         installFocusBridge();
@@ -134,18 +144,93 @@ window.addEventListener('load', async () => {
     }
 });
 
+function cellFromClientPoint(x, y) {
+    const metrics = term?.renderer?.getMetrics();
+    if (!metrics || !metrics.width || !metrics.height)
+        return null;
+    const canvas = term.renderer.getCanvas?.() || term.canvas || terminalElement;
+    const rect = canvas.getBoundingClientRect();
+    const relX = Math.max(0, x - rect.left);
+    const relY = Math.max(0, y - rect.top);
+    const col = Math.max(0, Math.min(term.cols - 1, Math.floor(relX / metrics.width)));
+    const row = Math.max(0, Math.min(term.rows - 1, Math.floor(relY / metrics.height)));
+    return { col, row };
+}
+
+function applyCellRangeSelection(a, b) {
+    if (!term || !a || !b)
+        return;
+    let startRow = a.row, startCol = a.col;
+    let endRow = b.row, endCol = b.col;
+    if (endRow < startRow || (endRow === startRow && endCol < startCol)) {
+        [startRow, endRow] = [endRow, startRow];
+        [startCol, endCol] = [endCol, startCol];
+    }
+    const length = Math.max(1, (endRow - startRow) * term.cols + (endCol - startCol) + 1);
+    term.select(startCol, startRow, length);
+    native.selectionChanged(term.getSelection() || '');
+}
+
+function writeTerminalBytes(bytes) {
+    term.write(bytes);
+    if (bytes.includes(0x1b))
+        syncApplicationCursor();
+    scheduleScrollSync();
+}
+
 function installBridgeExports() {
     window.exports.write = (data) => {
-        const bytes = latin1StringToBytes(data);
-        term.write(bytes);
-        if (bytes.includes(0x1b))
-            syncApplicationCursor();
-        scheduleScrollSync();
+        writeTerminalBytes(latin1StringToBytes(data));
+    };
+
+    window.exports.writeBase64 = (b64) => {
+        if (!b64)
+            return;
+        const binary = atob(b64);
+        const len = binary.length;
+        const bytes = new Uint8Array(len);
+        for (let i = 0; i < len; i++)
+            bytes[i] = binary.charCodeAt(i) & 0xff;
+        writeTerminalBytes(bytes);
     };
 
     window.exports.getSize = () => [term.cols, term.rows];
 
-    window.exports.copy = () => term.copySelection();
+    window.exports.copy = () => {
+        const text = term.getSelection?.() || '';
+        if (text)
+            return text;
+        const copied = term.copySelection?.();
+        return typeof copied === 'string' ? copied : '';
+    };
+
+    window.exports.beginSelection = (x, y) => {
+        const cell = cellFromClientPoint(x, y);
+        if (!cell)
+            return;
+        selectionAnchor = cell;
+        applyCellRangeSelection(cell, cell);
+    };
+
+    window.exports.extendSelection = (x, y) => {
+        const cell = cellFromClientPoint(x, y);
+        if (!cell)
+            return;
+        if (!selectionAnchor)
+            selectionAnchor = cell;
+        applyCellRangeSelection(selectionAnchor, cell);
+    };
+
+    window.exports.selectAll = () => {
+        term.selectAll?.();
+        native.selectionChanged(term.getSelection() || '');
+    };
+
+    window.exports.clearSelection = () => {
+        selectionAnchor = null;
+        term.clearSelection?.();
+        native.selectionChanged('');
+    };
 
     window.exports.setFocused = (focus) => {
         terminalElement.classList.toggle('terminal-focused', !!focus);
@@ -163,8 +248,9 @@ function installBridgeExports() {
         const cellHeight = metrics?.height || 1;
         const scrollback = term.getScrollbackLength();
         const viewportY = scrollback - (y / cellHeight);
+        suppressNextScrollSync = true;
+        lastNativeScrollTop = y;
         term.scrollToLine(Math.round(viewportY));
-        scheduleScrollSync();
     };
 
     window.exports.updateStyle = async (nextStyle) => {
@@ -247,8 +333,11 @@ function installFocusBridge() {
             event.preventDefault();
     }, {capture: true});
     terminalElement.addEventListener('touchend', (event) => {
-        if (term.hasSelection())
-            return;
+        if (term.hasSelection()) {
+            selectionAnchor = null;
+            term.clearSelection();
+            native.selectionChanged('');
+        }
         event.preventDefault();
         event.stopImmediatePropagation();
         native.focus();
@@ -288,7 +377,6 @@ function installResizeBridge() {
 }
 
 function scheduleFit() {
-    requestResizePreview();
     clearTimeout(pendingResizeCommitTimeout);
     pendingResizeCommitTimeout = setTimeout(fitTerminal, resizeSettleDelayMs);
 }
@@ -371,6 +459,10 @@ function scheduleScrollSync() {
 function syncScroll() {
     if (!term?.renderer)
         return;
+    if (suppressNextScrollSync) {
+        suppressNextScrollSync = false;
+        return;
+    }
 
     const metrics = term.renderer.getMetrics();
     const scrollback = term.getScrollbackLength();

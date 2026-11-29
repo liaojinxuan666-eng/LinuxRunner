@@ -394,7 +394,7 @@ struct ManagerView: View {
     @AppStorage(BackgroundRunner.defaultsKey) private var keepRunningInBackground = false
     @ObservedObject private var backgroundRunner = BackgroundRunner.shared
     @AppStorage("LinuxRunner.experimentalMemoryPCFusion") private var memoryPCFusion = true
-    @AppStorage("LinuxRunner.appearance") private var appearance = "dark"
+    @AppStorage("LinuxRunner.appearance") private var appearance = "system"
     // One shared timer: a publisher stored on the view struct is rebuilt with
     // every re-render and its subscription was being dropped.
     private static let sharedSessionTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
@@ -422,15 +422,15 @@ struct ManagerView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            NavigationView { home }.navigationViewStyle(.stack)
+            LRNavigationContainer { home }
                 .tabItem { Label("Home", systemImage: "house") }.tag(0)
-            NavigationView { distributions }.navigationViewStyle(.stack)
+            LRNavigationContainer { distributions }
                 .tabItem { Label("Distributions", systemImage: "square.stack.3d.up") }.tag(1)
-            NavigationView { preferences }.navigationViewStyle(.stack)
+            LRNavigationContainer { preferences }
                 .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
         }
         .overlay(alignment: .bottom) { InstallProgressCard() }
-        .accentColor(Color(red: 0.36, green: 0.68, blue: 0.98))
+        .accentColor(LRDesign.cobalt)
         .preferredColorScheme(appearance == "system" ? nil : appearance == "light" ? .light : .dark)
         .onAppear {
             LongTaskCenter.shared.start()
@@ -536,19 +536,24 @@ struct ManagerView: View {
         startingRuntime = true
         // Yield once so the native loading state can be drawn before the
         // existing serialized boot path initializes the runtime.
-        DispatchQueue.main.async {
+        Task.detached(priority: .userInitiated) {
             let result = LRRuntimeBridge.startRuntime()
-            if LRRuntimeBridge.isRunning() {
-                if terminal.sessionTerminalUUID == nil {
-                    terminal.loadViewIfNeeded()
-                    terminal.startNewSession()
+            let running = LRRuntimeBridge.isRunning()
+            let status = LRRuntimeBridge.runtimeStatus()
+            let summary = LRRuntimeBridge.desktopSessionSummary()
+            await MainActor.run {
+                if running {
+                    if terminal.sessionTerminalUUID == nil {
+                        terminal.loadViewIfNeeded()
+                        terminal.startNewSession()
+                    }
+                } else {
+                    manager.error = "Runtime initialization failed (\(result)). " + status
                 }
-            } else {
-                manager.error = "Runtime initialization failed (\(result)). " + LRRuntimeBridge.runtimeStatus()
+                startingRuntime = false
+                desktopSummary = summary
+                manager.refresh()
             }
-            startingRuntime = false
-            desktopSummary = LRRuntimeBridge.desktopSessionSummary()
-            manager.refresh()
         }
     }
     /// Desktop state as the session reports it: Ready only after the window
@@ -570,34 +575,37 @@ struct ManagerView: View {
                     Spacer()
                     HomeStatus(phase: desktopPhase, open: LRRuntimeBridge.isRunning() ? openDesktop : nil, stop: desktopAlive ? { confirmStopDesktop = true } : nil)
                 }
-                DesktopPreviewCard(phase: desktopPhase, stateText: desktopSummary["state"] as? String ?? "", open: LRRuntimeBridge.isRunning() ? openDesktop : startRuntime)
-                primaryAction
+                DesktopPreviewCard(
+                    phase: desktopPhase,
+                    stateText: desktopSummary["state"] as? String ?? "",
+                    primaryTitle: LRRuntimeBridge.isRunning() ? (desktopAlive ? "Resume Desktop" : "Open Desktop") : (startingRuntime ? "Starting…" : "Start Linux"),
+                    isBusy: startingRuntime,
+                    open: LRRuntimeBridge.isRunning() ? openDesktop : startRuntime,
+                    openTerminal: activeEnvironment.map { env in { openTerminal(env) } }
+                )
                 if let warning = desktopUserWarning {
                     Label(warning, systemImage: "person.crop.circle.badge.exclamationmark").font(.footnote).foregroundColor(.orange)
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.orange.opacity(0.12)))
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.12)))
                 }
-                HStack(spacing: 14) {
-                    homeTile("Terminal", "terminal.fill", [.gray, .black], large: true, enabled: activeEnvironment != nil) { if let environment = activeEnvironment { openTerminal(environment) } }
-                    NavigationLink(destination: AppStoreView(manager: manager, run: run)) { HomeTile(title: "App Store", symbol: "bag.fill", colors: [.blue, .indigo], large: true) }
+                HStack(spacing: 12) {
+                    NavigationLink(destination: AppStoreView(manager: manager, run: run)) { HomeTile(title: "App Store", symbol: "bag", colors: [LRDesign.cobalt], large: true) }
                         .buttonStyle(HomeTileStyle()).disabled(activeEnvironment == nil).accessibilityIdentifier("App Store")
+                    NavigationLink(destination: ModesView()) { HomeTile(title: "Modes", symbol: "sparkles", colors: [LRDesign.cobalt], large: true) }
+                        .buttonStyle(HomeTileStyle()).accessibilityIdentifier("Modes")
                 }
-                // System tools, as large cards with Terminal and App Store.
-                HStack(spacing: 14) {
-                    NavigationLink(destination: SystemResourcesView()) { HomeTile(title: "CPU & Memory", symbol: "memorychip.fill", colors: [.purple, .indigo], large: true) }
+                HStack(spacing: 12) {
+                    NavigationLink(destination: SystemResourcesView()) { HomeTile(title: "CPU & Memory", symbol: "memorychip", colors: [.secondary], large: true) }
                         .buttonStyle(HomeTileStyle()).accessibilityIdentifier("CPU & Memory")
-                    homeTile("Task Manager", "chart.line.uptrend.xyaxis", [.yellow, .orange], large: true, enabled: LRRuntimeBridge.isRunning()) { showTaskManager = true }
+                    homeTile("Task Manager", "waveform.path.ecg", [.secondary], large: true, enabled: LRRuntimeBridge.isRunning()) { showTaskManager = true }
                 }
                 .fullScreenCover(isPresented: $showTaskManager) { TaskManagerView() }
-                // A plain row, not a LazyVGrid: navigation links inside lazily
-                // recycled grid cells stop responding after repeated push/pop
-                // (the whole row "froze" going GPU -> back -> Devices).
-                HStack(alignment: .top, spacing: 14) {
+                HStack(alignment: .top, spacing: 10) {
                     if let environment = activeEnvironment {
-                        NavigationLink(destination: files(environment)) { HomeTile(title: "Files", symbol: "folder.fill", colors: [.cyan, .blue]) }.buttonStyle(HomeTileStyle())
-                    } else { HomeTile(title: "Files", symbol: "folder.fill", colors: [.cyan, .blue]).opacity(0.4) }
-                    NavigationLink(destination: GraphicsSettingsView()) { HomeTile(title: "GPU", symbol: "cpu.fill", colors: [.green, .teal], badge: gpuInUse) }.buttonStyle(HomeTileStyle())
-                    NavigationLink(destination: DevicesView()) { HomeTile(title: "Devices", symbol: "cable.connector", colors: [.orange, .red]) }.buttonStyle(HomeTileStyle())
-                    NavigationLink(destination: GuestCrashListView()) { HomeTile(title: "Diagnostics", symbol: "stethoscope", colors: [.pink, .purple]) }.buttonStyle(HomeTileStyle())
+                        NavigationLink(destination: files(environment)) { HomeTile(title: "Files", symbol: "folder", colors: [LRDesign.cobalt]) }.buttonStyle(HomeTileStyle())
+                    } else { HomeTile(title: "Files", symbol: "folder", colors: [.secondary]).opacity(0.4) }
+                    NavigationLink(destination: GraphicsSettingsView()) { HomeTile(title: "GPU", symbol: "cpu", colors: [gpuInUse ? .green : .secondary], badge: gpuInUse) }.buttonStyle(HomeTileStyle())
+                    NavigationLink(destination: DevicesView()) { HomeTile(title: "Devices", symbol: "cable.connector", colors: [.secondary]) }.buttonStyle(HomeTileStyle())
+                    NavigationLink(destination: GuestCrashListView()) { HomeTile(title: "Diagnostics", symbol: "stethoscope", colors: [.secondary]) }.buttonStyle(HomeTileStyle())
                 }
                 HomeTasks(center: LongTaskCenter.shared)
                 if !LRRuntimeBridge.isRunning() && !startingRuntime {
@@ -955,25 +963,112 @@ final class NativeContainer: UIViewController {
 struct TerminalScreen: View {
     let controller: TerminalViewController
     @Environment(\.dismiss) private var dismiss
+    @State private var showQuickAppearance = false
+    @State private var showSettings = false
+    @State private var fontSize: Double = UserPreferences.shared().fontSize.doubleValue
+    @AppStorage("LinuxRunnerTerminal.trueBlack") private var trueBlack = true
+
     private var distributionName: String {
         let root = LRRuntimeBridge.activeRootName()
         let catalog = try? EnvironmentCatalog.read(LRRuntimeBridge.catalogURL())
         return catalog?.environments.first(where: { $0.rootfsName == root })?.name ?? "Linux"
     }
+
     var body: some View {
-        // Minimal chrome: true black and one blue Done (font size is in Settings).
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Circle().fill(Color.green).frame(width: 7, height: 7)
+                    Text(distributionName)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 11).padding(.vertical, 6)
+                .background(Capsule().fill(.ultraThinMaterial))
+
                 Spacer()
-                Button("Done") { dismiss() }.font(.body.weight(.semibold)).foregroundColor(.accentColor)
+
+                HStack(spacing: 4) {
+                    Button { showQuickAppearance.toggle() } label: {
+                        Image(systemName: "textformat.size")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 30, height: 28)
+                    }
+                    .popover(isPresented: $showQuickAppearance) { quickAppearancePopover }
+                    .accessibilityLabel("Font Size and Appearance")
+
+                    Button { showSettings = true } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.footnote.weight(.semibold))
+                            .frame(width: 30, height: 28)
+                    }
+                    .accessibilityLabel("Terminal Settings")
+
+                    Divider().frame(height: 14).padding(.horizontal, 2)
+
+                    Button("Done") { dismiss() }
+                        .font(.footnote.weight(.semibold))
+                        .foregroundColor(LRDesign.cobalt)
+                        .padding(.horizontal, 8)
+                }
+                .foregroundColor(.primary)
+                .padding(.horizontal, 6).padding(.vertical, 3)
+                .background(Capsule().fill(.ultraThinMaterial))
             }
-            .padding(.horizontal, 16).padding(.vertical, 8)
+            .padding(.horizontal, 12).padding(.vertical, 6)
+
             NativeController(controller: controller)
-        }.background(Color.black.ignoresSafeArea())
-         .onAppear { currentTerminalViewController = controller }
-         .onDisappear {
-             if currentTerminalViewController === controller { currentTerminalViewController = nil }
-         }
+        }
+        .background(Color.black.ignoresSafeArea())
+        .sheet(isPresented: $showSettings) {
+            LRNavigationContainer {
+                TerminalSettingsView()
+                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showSettings = false } } }
+            }
+        }
+        .onAppear {
+            currentTerminalViewController = controller
+            fontSize = UserPreferences.shared().fontSize.doubleValue
+        }
+        .onDisappear {
+            if currentTerminalViewController === controller { currentTerminalViewController = nil }
+        }
+    }
+
+    private var quickAppearancePopover: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("Font Size").font(.subheadline.weight(.semibold))
+                Spacer()
+                Text("\(Int(fontSize)) pt").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 12) {
+                Button { adjustFont(-1) } label: { Image(systemName: "minus").frame(width: 36, height: 32) }
+                    .buttonStyle(.bordered)
+                Slider(value: $fontSize, in: 9...28, step: 1)
+                    .onChange(of: fontSize) { _ in applyFontSize() }
+                Button { adjustFont(1) } label: { Image(systemName: "plus").frame(width: 36, height: 32) }
+                    .buttonStyle(.bordered)
+            }
+            Toggle("OLED True Black", isOn: $trueBlack)
+                .font(.subheadline)
+                .onChange(of: trueBlack) { _ in
+                    let prefs = UserPreferences.shared()
+                    prefs.fontSize = prefs.fontSize
+                }
+        }
+        .padding(16)
+        .frame(width: 260)
+    }
+
+    private func adjustFont(_ delta: Double) {
+        fontSize = min(28, max(9, fontSize + delta))
+        applyFontSize()
+    }
+
+    private func applyFontSize() {
+        UserPreferences.shared().fontSize = NSNumber(value: fontSize)
     }
 }
 
@@ -2355,6 +2450,8 @@ private struct TerminalSettingsView: View {
     @State private var controlSpace = false
     @State private var hideExtraKeys = false
     @AppStorage("LinuxRunnerTerminal.sharpness") private var sharpness = "sharp"
+    @AppStorage("LinuxRunnerTerminal.trueBlack") private var trueBlack = true
+    @State private var fontFamily = "JetBrainsMono Nerd Font Mono"
     var body: some View {
         Form {
             Section {
@@ -2363,8 +2460,17 @@ private struct TerminalSettingsView: View {
                     .onChange(of: sharpness) { _ in prefs.fontSize = prefs.fontSize }
             } footer: { Text("Sharp draws terminal text at the screen's full resolution. Battery Saver uses one pixel per point, as earlier versions did on iPhone: lighter, but blurry on Retina screens.") }
             Section("Appearance") {
+                Picker("Font", selection: $fontFamily) {
+                    Text("JetBrains Mono (Default)").tag("\"JetBrainsMono Nerd Font Mono\", \"FiraCode Nerd Font Mono\", ui-monospace, \"SFMono-Regular\", Menlo, Monaco, monospace")
+                    Text("JetBrains Mono Nerd").tag("JetBrainsMono Nerd Font Mono")
+                    Text("Fira Code Nerd").tag("FiraCode Nerd Font Mono")
+                    Text("System Monospace").tag("ui-monospace")
+                }
+                .onChange(of: fontFamily) { prefs.fontFamily = $0 }
                 Stepper(value: $fontSize, in: 8...32, step: 1) { HStack { Text("Font Size"); Spacer(); Text("\(Int(fontSize)) pt").foregroundStyle(.secondary) } }
                     .onChange(of: fontSize) { prefs.fontSize = NSNumber(value: $0) }
+                Toggle("OLED True Black", isOn: $trueBlack)
+                    .onChange(of: trueBlack) { _ in prefs.fontSize = prefs.fontSize }
                 Picker("Cursor", selection: $cursor) { Text("Block").tag(0); Text("Bar").tag(1); Text("Underline").tag(2) }
                     .onChange(of: cursor) { if let v = CursorStyle(rawValue: $0) { prefs.cursorStyle = v } }
                 Toggle("Blinking Cursor", isOn: $blink).onChange(of: blink) { prefs.blinkCursor = $0 }
@@ -2382,6 +2488,8 @@ private struct TerminalSettingsView: View {
         }
         .navigationTitle("Terminal & Keyboard")
         .onAppear {
+                        let currentFont: String = prefs.fontFamily
+            fontFamily = currentFont.isEmpty ? "JetBrainsMono Nerd Font Mono" : currentFont
             fontSize = prefs.fontSize.doubleValue; cursor = prefs.cursorStyle.rawValue; blink = prefs.blinkCursor; scheme = prefs.colorScheme.rawValue
             capsLock = prefs.capsLockMapping.rawValue; optionEscape = prefs.optionMapping == OptionMapEsc; backtickEscape = prefs.backtickMapEscape
             controlSpace = prefs.overrideControlSpace; hideExtraKeys = prefs.hideExtraKeysWithExternalKeyboard

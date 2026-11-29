@@ -45,6 +45,23 @@ typedef struct linux_tty *tty_t;
 
 @end
 
+@interface WeakTerminalMessageHandler : NSObject <WKScriptMessageHandler>
+@property (weak) id<WKScriptMessageHandler> handler;
+@end
+@implementation WeakTerminalMessageHandler
+- (instancetype)initWithHandler:(id<WKScriptMessageHandler>)handler {
+    if (self = [super init]) {
+        _handler = handler;
+    }
+    return self;
+}
+- (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.handler userContentController:userContentController didReceiveScriptMessage:message];
+}
+@end
+
+static NSString *const TERMINAL_HANDLERS[] = {@"load", @"log", @"sendInput", @"resize", @"propUpdate"};
+
 @interface CustomWebView : WKWebView
 @end
 @implementation CustomWebView
@@ -122,11 +139,10 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
                                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                                      forMainFrameOnly:YES];
         [config.userContentController addUserScript:bootstrapStyleUserScript];
-        [config.userContentController addScriptMessageHandler:self name:@"load"];
-        [config.userContentController addScriptMessageHandler:self name:@"log"];
-        [config.userContentController addScriptMessageHandler:self name:@"sendInput"];
-        [config.userContentController addScriptMessageHandler:self name:@"resize"];
-        [config.userContentController addScriptMessageHandler:self name:@"propUpdate"];
+        id<WKScriptMessageHandler> weakHandler = [[WeakTerminalMessageHandler alloc] initWithHandler:self];
+        for (size_t i = 0; i < sizeof(TERMINAL_HANDLERS) / sizeof(TERMINAL_HANDLERS[0]); i++) {
+            [config.userContentController addScriptMessageHandler:weakHandler name:TERMINAL_HANDLERS[i]];
+        }
         // Make the web view really big so that if a program tries to write to the terminal before it's displayed, the text probably won't wrap too badly.
         CGRect webviewSize = CGRectMake(0, 0, 10000, 10000);
         _webView = [[CustomWebView alloc] initWithFrame:webviewSize configuration:config];
@@ -369,11 +385,12 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
     }
 #endif
 
-    NSString *dataString = [[NSString alloc] initWithBytes:data.bytes length:data.length encoding:NSISOLatin1StringEncoding];
-    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:@[dataString ?: @""] options:0 error:nil];
-    NSString *jsonArgs = [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding];
-    NSString *jsToEvaluate = [NSString stringWithFormat:@"exports.write.apply(null, %@)", jsonArgs ?: @"[\"\"]"];
-    [self.webView evaluateJavaScript:jsToEvaluate completionHandler:^(id result, NSError *error) {
+    NSString *base64Payload = [data base64EncodedStringWithOptions:0] ?: @"";
+    [self.webView callAsyncJavaScript:@"if (window.exports && window.exports.writeBase64) { window.exports.writeBase64(b64); } else if (window.exports && window.exports.write) { window.exports.write(atob(b64)); }"
+                            arguments:@{@"b64": base64Payload}
+                              inFrame:nil
+                       inContentWorld:WKContentWorld.pageWorld
+                    completionHandler:^(id result, NSError *error) {
         BOOL needsRefresh = NO;
 #if !ISH_LINUX
         lock(&self->_dataLock);
@@ -447,8 +464,19 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
         tty->ops->hangup(tty);
 #endif
     }
+    if (_webView != nil) {
+        WKUserContentController *controller = _webView.configuration.userContentController;
+        void (^cleanup)(void) = ^{
+            for (size_t i = 0; i < sizeof(TERMINAL_HANDLERS) / sizeof(TERMINAL_HANDLERS[0]); i++) {
+                [controller removeScriptMessageHandlerForName:TERMINAL_HANDLERS[i]];
+            }
+        };
+        if (NSThread.isMainThread) cleanup();
+        else dispatch_async(dispatch_get_main_queue(), cleanup);
+    }
     @synchronized (Terminal.class) {
         [terminals removeObjectForKey:self.terminalsKey];
+        if (self.uuid) [terminalsByUUID removeObjectForKey:self.uuid];
     }
 }
 

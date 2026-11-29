@@ -30,4 +30,6 @@ enum OverrideAppearance {
 
 @property (nonatomic) Terminal *terminal;
 
+- (void)clearScrollback:(nullable id)sender;
+
 @end
