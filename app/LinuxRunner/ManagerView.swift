@@ -896,7 +896,7 @@ struct ManagerView: View {
         HStack(alignment: .firstTextBaseline) { Text(title).foregroundColor(.secondary); Spacer(); Text(value).multilineTextAlignment(.trailing).textSelection(.enabled) }.font(.callout)
     }
     private func files(_ environment: LinuxEnvironment) -> some View {
-        ExchangeFilesView(environment: environment, manager: manager, share: $share)
+        LinuxFileBrowserView(environment: environment, manager: manager, share: $share)
     }
     private func transfer(result: Result<[URL], Error>, root: String) {
         do {
@@ -1816,6 +1816,7 @@ struct ExecutionEngineView: View {
     @State private var status = LRRuntimeBridge.executionBackendStatus() as? [String: Any] ?? [:]
     @State private var report = LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]
     @State private var mode = LRRuntimeBridge.executionMode()
+    @State private var jitOptions = LRRuntimeBridge.jitTuningOptions()
     private let ticker = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var requested = false
     @State private var message: String?
@@ -1848,6 +1849,17 @@ struct ExecutionEngineView: View {
                     }.onChange(of: mode) { LRRuntimeBridge.setExecutionMode($0) }
                 } footer: {
                     Text("Interpreter always works. Automatic and JIT start the JIT only after iOS allows it — LinuxRunner launched or attached by StikDebug — and otherwise keep the interpreter. The active backend above is what actually runs.")
+                }
+                Section {
+                    jitToggle("Cross-Process PIC Code Sharing", key: "pic")
+                    jitToggle("SIMD & Floating-Point Translation", key: "simd")
+                    jitToggle("Hot Loop Register Promotion", key: "loop")
+                    jitToggle("Direct Block Chaining", key: "link")
+                    jitToggle("Guest Register Pinning", key: "pin")
+                } header: {
+                    Text("JIT Workload & Acceleration")
+                } footer: {
+                    Text("Controls which workloads the ARM64 JIT translates natively (shared glibc/Python/desktop libraries via PIC, NEON/FP math, tight loops, and direct block links). Changes apply after restarting LinuxRunner.")
                 }
                 if !active && (mode != "interpreter" || (report["debugger"] as? Bool ?? false)) {
                     Section {
@@ -1894,9 +1906,19 @@ struct ExecutionEngineView: View {
         default: return .secondary
         }
     }
+    private func jitToggle(_ title: String, key: String) -> some View {
+        Toggle(title, isOn: Binding(
+            get: { jitOptions[key]?.boolValue ?? true },
+            set: { value in
+                LRRuntimeBridge.setJITTuningOption(key, enabled: value)
+                jitOptions = LRRuntimeBridge.jitTuningOptions()
+            }
+        ))
+    }
     private func refresh() {
         status = LRRuntimeBridge.executionBackendStatus() as? [String: Any] ?? [:]
         report = LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]
+        jitOptions = LRRuntimeBridge.jitTuningOptions()
     }
     private func activate(retryQuarantined: Bool = false) {
         var detail: NSString?

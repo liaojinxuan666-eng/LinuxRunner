@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import os
 
 // MARK: - Apple Minimalist Design Tokens
@@ -767,5 +768,588 @@ struct LRNavRow: View {
             Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundColor(Color(.tertiaryLabel))
         }
         .padding(.vertical, 4).contentShape(Rectangle())
+    }
+}
+
+
+// MARK: - Full Linux RootFS File Browser
+
+struct LinuxFileItem: Identifiable, Hashable {
+    var id: String { path }
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let isSymlink: Bool
+    let symlinkTarget: String
+    let isExecutable: Bool
+    let bytes: Int64
+    let modified: Date
+    let permissions: String
+
+    var fileExtension: String {
+        (name as NSString).pathExtension.lowercased()
+    }
+
+    var isImage: Bool {
+        ["png", "jpg", "jpeg", "gif", "webp", "bmp", "heic"].contains(fileExtension)
+    }
+
+    var iconName: String {
+        if isDirectory { return isSymlink ? "folder.badge.gearshape" : "folder.fill" }
+        if isSymlink { return "link" }
+        if isImage { return "photo" }
+        if ["sh", "bash", "zsh", "py", "c", "h", "cpp", "swift", "js", "ts", "rs", "go", "rb"].contains(fileExtension) {
+            return "chevron.left.forwardslash.chevron.right"
+        }
+        if ["json", "yaml", "yml", "toml", "conf", "cfg", "ini", "plist", "xml", "env"].contains(fileExtension) {
+            return "doc.badge.gearshape"
+        }
+        if ["tar", "gz", "tgz", "xz", "bz2", "zip", "deb", "rpm", "zst"].contains(fileExtension) {
+            return "doc.zipper"
+        }
+        if ["log", "txt", "md", "csv"].contains(fileExtension) {
+            return "doc.text"
+        }
+        if isExecutable { return "terminal" }
+        return "doc"
+    }
+
+    var iconColor: Color {
+        if isDirectory { return LRDesign.cobalt }
+        if isSymlink { return .purple }
+        if isImage { return .pink }
+        if ["sh", "bash", "zsh", "py", "c", "h", "cpp", "swift", "js", "ts", "rs", "go"].contains(fileExtension) {
+            return .orange
+        }
+        if ["json", "yaml", "yml", "toml", "conf", "cfg", "ini", "xml"].contains(fileExtension) {
+            return .teal
+        }
+        if ["tar", "gz", "tgz", "xz", "bz2", "zip", "deb", "rpm", "zst"].contains(fileExtension) {
+            return .indigo
+        }
+        if isExecutable { return .green }
+        return .secondary
+    }
+}
+
+struct LinuxFileBrowserView: View {
+    let environment: LinuxEnvironment
+    @ObservedObject var manager: EnvironmentManager
+    @Binding var share: ExportItem?
+    @State private var currentPath: String
+    @State private var entries: [LinuxFileItem] = []
+    @State private var searchText = ""
+    @State private var showHidden = false
+    @State private var loading = false
+    @State private var errorMessage: String?
+    @State private var showNewFolderAlert = false
+    @State private var newFolderName = ""
+    @State private var showImporter = false
+    @State private var pendingDelete: LinuxFileItem?
+    @State private var copiedBanner: String?
+
+    init(environment: LinuxEnvironment, manager: EnvironmentManager, share: Binding<ExportItem?>, initialPath: String = "/") {
+        self.environment = environment
+        self.manager = manager
+        self._share = share
+        self._currentPath = State(initialValue: initialPath)
+    }
+
+    private let quickPaths: [(label: String, path: String, icon: String)] = [
+        ("/", "/", "internaldrive"),
+        ("root", "/root", "house"),
+        ("home", "/home", "person.2"),
+        ("etc", "/etc", "gearshape"),
+        ("log", "/var/log", "doc.text.magnifyingglass"),
+        ("tmp", "/tmp", "clock"),
+    ]
+
+    private var filteredEntries: [LinuxFileItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return entries }
+        return entries.filter { $0.name.localizedCaseInsensitiveContains(q) }
+    }
+
+    private var parentPath: String? {
+        guard currentPath != "/" else { return nil }
+        let parent = (currentPath as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+
+    var body: some View {
+        List {
+            Section {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(quickPaths, id: \.path) { item in
+                            Button {
+                                navigate(to: item.path)
+                            } label: {
+                                Label(item.label, systemImage: item.icon)
+                                    .font(.caption.weight(.semibold))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(currentPath == item.path ? LRDesign.cobalt : Color(.tertiarySystemFill))
+                                    )
+                                    .foregroundColor(currentPath == item.path ? .white : .primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .listRowInsets(EdgeInsets(top: 6, leading: 14, bottom: 6, trailing: 14))
+            } header: {
+                HStack(spacing: 6) {
+                    Text(currentPath)
+                        .font(.system(.caption, design: .monospaced))
+                        .textCase(nil)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                    Spacer()
+                    if let parent = parentPath {
+                        Button {
+                            navigate(to: parent)
+                        } label: {
+                            Label("Up", systemImage: "arrow.up.to.line")
+                                .font(.caption.weight(.semibold))
+                                .textCase(nil)
+                        }
+                    }
+                }
+            }
+
+            if let copiedBanner {
+                Section {
+                    Label(copiedBanner, systemImage: "checkmark.circle.fill")
+                        .font(.footnote)
+                        .foregroundColor(.green)
+                }
+            }
+
+            if let errorMessage {
+                Section {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
+                        .font(.footnote)
+                        .foregroundColor(.orange)
+                }
+            }
+
+            Section {
+                if loading && entries.isEmpty {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("Loading directory…").font(.subheadline).foregroundColor(.secondary)
+                    }
+                } else if filteredEntries.isEmpty {
+                    Text(searchText.isEmpty ? "Empty directory" : "No matching files")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                } else {
+                    ForEach(filteredEntries) { item in
+                        if item.isDirectory {
+                            Button {
+                                navigate(to: item.path)
+                            } label: {
+                                fileRow(item)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu { itemContextMenu(item) }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) { pendingDelete = item } label: { Label("Delete", systemImage: "trash") }
+                            }
+                        } else {
+                            NavigationLink(destination: LinuxFilePreviewView(item: item, environment: environment, share: $share, onSaved: { reload() })) {
+                                fileRow(item)
+                            }
+                            .contextMenu { itemContextMenu(item) }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                Button(role: .destructive) { pendingDelete = item } label: { Label("Delete", systemImage: "trash") }
+                                Button { exportForShare(item) } label: { Label("Share", systemImage: "square.and.arrow.up") }.tint(LRDesign.cobalt)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("\(filteredEntries.count) items")
+            }
+
+            Section {
+                NavigationLink(destination: ExchangeFilesView(environment: environment, manager: manager, share: $share)) {
+                    Label("Shared Exchange Folder", systemImage: "arrow.left.arrow.right.circle")
+                }
+            } footer: {
+                Text("Browsing \(environment.name) root filesystem directly. Tap any text, script, config or image file to inspect or edit.")
+            }
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle(currentPath == "/" ? environment.name : (currentPath as NSString).lastPathComponent)
+        .navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $searchText, prompt: "Filter in \(currentPath)")
+        .refreshable { reload() }
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                Menu {
+                    Button {
+                        showHidden.toggle()
+                        reload()
+                    } label: {
+                        Label(showHidden ? "Hide Dotfiles" : "Show Hidden Files", systemImage: showHidden ? "eye.slash" : "eye")
+                    }
+                    Button {
+                        newFolderName = ""
+                        showNewFolderAlert = true
+                    } label: {
+                        Label("New Folder", systemImage: "folder.badge.plus")
+                    }
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("Import from iOS Files", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        copyPath(currentPath)
+                    } label: {
+                        Label("Copy Current Path", systemImage: "doc.on.doc")
+                    }
+                    Button { reload() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
+        .alert("New Folder", isPresented: $showNewFolderAlert) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Cancel", role: .cancel) {}
+            Button("Create") { createFolder() }
+        } message: {
+            Text("Create a new directory inside \(currentPath).")
+        }
+        .alert("Delete Item?", isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } })) {
+            Button("Cancel", role: .cancel) { pendingDelete = nil }
+            Button("Delete", role: .destructive) {
+                if let item = pendingDelete { deleteItem(item) }
+                pendingDelete = nil
+            }
+        } message: {
+            if let item = pendingDelete {
+                Text("Permanently delete \(item.path) from \(environment.name)?")
+            }
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
+            importFile(result)
+        }
+        .onAppear { reload() }
+    }
+
+    private func fileRow(_ item: LinuxFileItem) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: item.iconName)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundColor(item.iconColor)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.permissions)
+                        .font(.system(.caption2, design: .monospaced))
+                        .foregroundColor(.secondary)
+                    if item.isSymlink && !item.symlinkTarget.isEmpty {
+                        Text("→ \(item.symlinkTarget)")
+                            .font(.caption2)
+                            .foregroundColor(.purple)
+                            .lineLimit(1)
+                    } else if !item.isDirectory {
+                        Text(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file))
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                }
+            }
+            Spacer(minLength: 4)
+            if item.isDirectory {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(Color(.tertiaryLabel))
+            }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(_ item: LinuxFileItem) -> some View {
+        Button { copyPath(item.path) } label: { Label("Copy Linux Path", systemImage: "doc.on.doc") }
+        if !item.isDirectory {
+            Button { exportForShare(item) } label: { Label("Share / Export", systemImage: "square.and.arrow.up") }
+        }
+        Button(role: .destructive) { pendingDelete = item } label: { Label("Delete", systemImage: "trash") }
+    }
+
+    private func navigate(to path: String) {
+        currentPath = path
+        searchText = ""
+        reload()
+    }
+
+    private func reload() {
+        loading = true
+        errorMessage = nil
+        let targetPath = currentPath
+        let root = environment.rootfsName
+        let hidden = showHidden
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let raw = try LRRuntimeBridge.linuxDirectoryEntries(targetPath, root: root, showHidden: hidden)
+                let parsed: [LinuxFileItem] = raw.compactMap { dict in
+                    guard let name = dict["name"] as? String,
+                          let path = dict["path"] as? String else { return nil }
+                    return LinuxFileItem(
+                        name: name,
+                        path: path,
+                        isDirectory: (dict["directory"] as? Bool) ?? false,
+                        isSymlink: (dict["symlink"] as? Bool) ?? false,
+                        symlinkTarget: (dict["symlinkTarget"] as? String) ?? "",
+                        isExecutable: (dict["executable"] as? Bool) ?? false,
+                        bytes: (dict["bytes"] as? NSNumber)?.int64Value ?? 0,
+                        modified: (dict["modified"] as? Date) ?? Date(),
+                        permissions: (dict["permissions"] as? String) ?? "---------"
+                    )
+                }
+                DispatchQueue.main.async {
+                    self.entries = parsed
+                    self.loading = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.entries = []
+                    self.errorMessage = error.localizedDescription
+                    self.loading = false
+                }
+            }
+        }
+    }
+
+    private func createFolder() {
+        let trimmed = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/") else {
+            errorMessage = "Choose a single valid folder name."
+            return
+        }
+        let target = currentPath == "/" ? "/\(trimmed)" : "\(currentPath)/\(trimmed)"
+        do {
+            try LRRuntimeBridge.createLinuxDirectory(target, root: environment.rootfsName)
+            reload()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func deleteItem(_ item: LinuxFileItem) {
+        do {
+            try LRRuntimeBridge.deleteLinuxItem(item.path, root: environment.rootfsName)
+            reload()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func exportForShare(_ item: LinuxFileItem) {
+        do {
+            let url = try LRRuntimeBridge.exportLinuxFileForShare(item.path, root: environment.rootfsName)
+            share = ExportItem(url: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func importFile(_ result: Result<[URL], Error>) {
+        do {
+            guard let source = try result.get().first else { return }
+            try LRRuntimeBridge.importFile(source, toLinuxDirectory: currentPath, root: environment.rootfsName)
+            reload()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func copyPath(_ path: String) {
+        UIPasteboard.general.string = path
+        copiedBanner = "Copied \(path)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if copiedBanner == "Copied \(path)" { copiedBanner = nil }
+        }
+    }
+}
+
+struct LinuxFilePreviewView: View {
+    let item: LinuxFileItem
+    let environment: LinuxEnvironment
+    @Binding var share: ExportItem?
+    var onSaved: () -> Void
+
+    @State private var textContent: String?
+    @State private var previewImage: UIImage?
+    @State private var isEditing = false
+    @State private var truncated = false
+    @State private var loading = true
+    @State private var statusMessage: String?
+    @State private var errorMessage: String?
+
+    var body: some View {
+        Group {
+            if loading {
+                VStack(spacing: 12) {
+                    ProgressView()
+                    Text("Reading \(item.name)…").font(.subheadline).foregroundColor(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let previewImage {
+                ScrollView([.horizontal, .vertical]) {
+                    Image(uiImage: previewImage)
+                        .resizable()
+                        .scaledToFit()
+                        .padding()
+                }
+                .background(Color(.systemGroupedBackground))
+            } else if let content = textContent {
+                VStack(spacing: 0) {
+                    if truncated {
+                        Label("Showing first 512 KB (read-only for large files).", systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundColor(.orange)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemGroupedBackground))
+                    }
+                    if let statusMessage {
+                        Label(statusMessage, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundColor(.green)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(.secondarySystemGroupedBackground))
+                    }
+                    if isEditing && !truncated {
+                        TextEditor(text: Binding(
+                            get: { textContent ?? "" },
+                            set: { textContent = $0 }
+                        ))
+                        .font(.system(.footnote, design: .monospaced))
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .padding(8)
+                    } else {
+                        ScrollView {
+                            Text(content.isEmpty ? "(Empty file)" : content)
+                                .font(.system(.footnote, design: .monospaced))
+                                .foregroundColor(content.isEmpty ? .secondary : .primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(14)
+                        }
+                    }
+                }
+            } else {
+                List {
+                    Section("File Details") {
+                        HStack { Text("Linux Path").foregroundColor(.secondary); Spacer(); Text(item.path).font(.system(.caption, design: .monospaced)).multilineTextAlignment(.trailing) }
+                        HStack { Text("Size").foregroundColor(.secondary); Spacer(); Text(ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)) }
+                        HStack { Text("Permissions").foregroundColor(.secondary); Spacer(); Text(item.permissions).font(.system(.caption, design: .monospaced)) }
+                        HStack { Text("Modified").foregroundColor(.secondary); Spacer(); Text(item.modified.formatted(date: .abbreviated, time: .shortened)) }
+                    }
+                    if let errorMessage {
+                        Section { Text(errorMessage).font(.footnote).foregroundColor(.orange) }
+                    } else {
+                        Section { Text("Binary file — preview is unavailable. You can export or share it to another app.").font(.footnote).foregroundColor(.secondary) }
+                    }
+                    Section {
+                        Button { exportFile() } label: { Label("Share / Export File", systemImage: "square.and.arrow.up") }
+                        Button { UIPasteboard.general.string = item.path; statusMessage = "Path copied" } label: { Label("Copy Linux Path", systemImage: "doc.on.doc") }
+                    }
+                }
+                .listStyle(.insetGrouped)
+            }
+        }
+        .navigationTitle(item.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if textContent != nil && !truncated {
+                    if isEditing {
+                        Button("Save") { saveText() }.bold()
+                    } else {
+                        Button("Edit") { isEditing = true }
+                    }
+                }
+                Button { exportFile() } label: { Image(systemName: "square.and.arrow.up") }
+            }
+        }
+        .onAppear { loadFile() }
+    }
+
+    private func loadFile() {
+        loading = true
+        let maxBytes: UInt = item.isImage ? 12 * 1024 * 1024 : 512 * 1024
+        let path = item.path
+        let root = environment.rootfsName
+        DispatchQueue.global(qos: .userInitiated).async {
+            var isTruncated: ObjCBool = false
+            do {
+                let data = try LRRuntimeBridge.readLinuxFile(path, root: root, maxBytes: maxBytes, truncated: &isTruncated)
+                if item.isImage, let img = UIImage(data: data) {
+                    DispatchQueue.main.async {
+                        self.previewImage = img
+                        self.truncated = isTruncated.boolValue
+                        self.loading = false
+                    }
+                    return
+                }
+                // Treat as text if valid UTF-8 and contains no NUL bytes.
+                if !data.contains(0), let decoded = String(data: data, encoding: .utf8) {
+                    DispatchQueue.main.async {
+                        self.textContent = decoded
+                        self.truncated = isTruncated.boolValue
+                        self.loading = false
+                    }
+                    return
+                }
+                DispatchQueue.main.async {
+                    self.loading = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.errorMessage = error.localizedDescription
+                    self.loading = false
+                }
+            }
+        }
+    }
+
+    private func saveText() {
+        guard let content = textContent, let data = content.data(using: .utf8) else { return }
+        do {
+            try LRRuntimeBridge.writeLinuxFile(item.path, data: data, root: environment.rootfsName)
+            isEditing = false
+            statusMessage = "Saved to \(item.path)"
+            onSaved()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func exportFile() {
+        do {
+            let url = try LRRuntimeBridge.exportLinuxFileForShare(item.path, root: environment.rootfsName)
+            share = ExportItem(url: url)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 }

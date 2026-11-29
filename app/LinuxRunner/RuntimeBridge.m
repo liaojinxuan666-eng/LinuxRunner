@@ -745,6 +745,7 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
     // TXM: only while a debugger is attached (a brk without StikDebug's script kills the app).
     if(allowed&LRJITTryPrepared)[paths addObject:@"txm"];
     NSString *why=txmDevice&&!traced?@"StikDebug is not attached with its universal.js script. On this device JIT needs that script, and StikDebug does not pick it for LinuxRunner by itself: use Attach with StikDebug in LinuxRunner (Settings › Execution Engine), or assign universal.js to LinuxRunner in StikDebug first.":@"The selected JIT method is quarantined after an interrupted activation. Use Activate JIT Now to review a manual retry.";
+    [self applyJITTuningEnvironment];
     for(NSString *path in paths){
         [defaults setObject:path forKey:LRJITAttemptKey];[defaults synchronize];
         char text[256]={0};int rc=jit_ios_acquire([path isEqual:@"txm"],text,sizeof text);
@@ -2209,6 +2210,250 @@ static int LRSharedDirectory(NSString *root,NSString *relative){
     if(directory>=0){struct stat st;if(!fstatat(directory,leaf.UTF8String,&st,AT_SYMLINK_NOFOLLOW)&&!S_ISDIR(st.st_mode))unlinkat(directory,leaf.UTF8String,0);close(directory);}
     if([[NSUUID alloc]initWithUUIDString:parent]&&[parent isEqual:parent.lastPathComponent])unlinkat(root,parent.UTF8String,AT_REMOVEDIR);
     close(root);
+}
+
+static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
+
++ (NSDictionary<NSString *, NSNumber *> *)jitTuningOptions {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL (^flag)(NSString *, BOOL) = ^BOOL(NSString *k, BOOL def) {
+        id v = [d objectForKey:[LRJITTuningPrefix stringByAppendingString:k]];
+        return v ? [v boolValue] : def;
+    };
+    return @{
+        @"pic": @(flag(@"pic", YES)),
+        @"simd": @(flag(@"simd", YES)),
+        @"loop": @(flag(@"loop", YES)),
+        @"link": @(flag(@"link", YES)),
+        @"pin": @(flag(@"pin", YES)),
+    };
+}
+
++ (void)setJITTuningOption:(NSString *)key enabled:(BOOL)enabled {
+    if (![@[@"pic", @"simd", @"loop", @"link", @"pin"] containsObject:key]) return;
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:[LRJITTuningPrefix stringByAppendingString:key]];
+    [self applyJITTuningEnvironment];
+}
+
++ (void)applyJITTuningEnvironment {
+    NSDictionary<NSString *, NSNumber *> *opts = [self jitTuningOptions];
+    setenv("ISH_JIT_PIC", [opts[@"pic"] boolValue] ? "1" : "0", 1);
+    setenv("ISH_JIT_SIMD", [opts[@"simd"] boolValue] ? "1" : "0", 1);
+    setenv("ISH_JIT_LOOP", [opts[@"loop"] boolValue] ? "1" : "0", 1);
+    setenv("ISH_JIT_LINK", [opts[@"link"] boolValue] ? "1" : "0", 1);
+    setenv("ISH_JIT_PIN", [opts[@"pin"] boolValue] ? "1" : "0", 1);
+}
+
+static NSString *LRCanonicalLinuxPath(NSString *rawPath) {
+    NSString *trimmed = [rawPath stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (trimmed.length == 0) return @"/";
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    for (NSString *comp in [trimmed componentsSeparatedByString:@"/"]) {
+        if (comp.length == 0 || [comp isEqualToString:@"."]) continue;
+        if ([comp isEqualToString:@".."]) {
+            if (parts.count > 0) [parts removeLastObject];
+            continue;
+        }
+        [parts addObject:comp];
+    }
+    return parts.count == 0 ? @"/" : [@"/" stringByAppendingString:[parts componentsJoinedByString:@"/"]];
+}
+
+static NSURL * _Nullable LRResolveLinuxPathURL(NSString *linuxPath, NSString *root, NSString **canonicalOut, NSError **error) {
+    if (!validRoot(root)) {
+        if (error) *error = lrError(EINVAL, @"Invalid Linux environment root.");
+        return nil;
+    }
+    NSURL *dataRoot = [[LRRuntimeBridge rootURL:root] URLByAppendingPathComponent:@"data" isDirectory:YES];
+    NSString *canonical = LRCanonicalLinuxPath(linuxPath);
+    if (canonicalOut) *canonicalOut = canonical;
+    if ([canonical isEqualToString:@"/"]) return dataRoot;
+    NSString *rel = [canonical substringFromIndex:1];
+    NSURL *target = [dataRoot URLByAppendingPathComponent:rel];
+    // Ensure resolved path never escapes <root>/data.
+    NSString *basePath = dataRoot.URLByStandardizingPath.path;
+    NSString *targetPath = target.URLByStandardizingPath.path;
+    if (![targetPath isEqualToString:basePath] && ![targetPath hasPrefix:[basePath stringByAppendingString:@"/"]]) {
+        if (error) *error = lrError(EACCES, @"Path escapes the Linux filesystem root.");
+        return nil;
+    }
+    return target;
+}
+
+static NSString *LRFormatModePermissions(mode_t m) {
+    char buf[10];
+    buf[0] = (m & S_IRUSR) ? 'r' : '-';
+    buf[1] = (m & S_IWUSR) ? 'w' : '-';
+    buf[2] = (m & S_IXUSR) ? 'x' : '-';
+    buf[3] = (m & S_IRGRP) ? 'r' : '-';
+    buf[4] = (m & S_IWGRP) ? 'w' : '-';
+    buf[5] = (m & S_IXGRP) ? 'x' : '-';
+    buf[6] = (m & S_IROTH) ? 'r' : '-';
+    buf[7] = (m & S_IWOTH) ? 'w' : '-';
+    buf[8] = (m & S_IXOTH) ? 'x' : '-';
+    buf[9] = '\0';
+    return [NSString stringWithUTF8String:buf];
+}
+
++ (NSArray<NSDictionary *> *)linuxDirectoryEntries:(NSString *)linuxPath root:(NSString *)root showHidden:(BOOL)showHidden error:(NSError **)error {
+    NSString *canonical = @"/";
+    NSURL *dirURL = LRResolveLinuxPathURL(linuxPath, root, &canonical, error);
+    if (!dirURL) return nil;
+    int fd = open(dirURL.fileSystemRepresentation, O_RDONLY | O_DIRECTORY);
+    if (fd < 0) {
+        if (error) *error = lrError(errno, [NSString stringWithFormat:@"Cannot open %@.", canonical]);
+        return nil;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        int saved = errno;
+        close(fd);
+        if (error) *error = lrError(saved, [NSString stringWithFormat:@"Cannot read %@.", canonical]);
+        return nil;
+    }
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (!showHidden && ent->d_name[0] == '.') continue;
+        struct stat st;
+        if (fstatat(fd, ent->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0) continue;
+        NSString *name = [NSString stringWithUTF8String:ent->d_name];
+        if (!name) continue;
+        BOOL isLink = S_ISLNK(st.st_mode);
+        BOOL isDir = S_ISDIR(st.st_mode);
+        NSString *linkTarget = @"";
+        if (isLink) {
+            char lbuf[PATH_MAX];
+            ssize_t len = readlinkat(fd, ent->d_name, lbuf, sizeof(lbuf) - 1);
+            if (len > 0) {
+                lbuf[len] = '\0';
+                linkTarget = [NSString stringWithUTF8String:lbuf] ?: @"";
+            }
+            struct stat targetSt;
+            if (fstatat(fd, ent->d_name, &targetSt, 0) == 0 && S_ISDIR(targetSt.st_mode)) {
+                isDir = YES;
+            }
+        }
+        NSString *fullLinuxPath = [canonical isEqualToString:@"/"]
+            ? [@"/" stringByAppendingString:name]
+            : [canonical stringByAppendingPathComponent:name];
+        NSDate *modDate = [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)st.st_mtime];
+        [items addObject:@{
+            @"name": name,
+            @"path": fullLinuxPath,
+            @"directory": @(isDir),
+            @"symlink": @(isLink),
+            @"symlinkTarget": linkTarget,
+            @"executable": @(!isDir && ((st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) != 0)),
+            @"bytes": @(st.st_size),
+            @"modified": modDate,
+            @"permissions": LRFormatModePermissions(st.st_mode),
+        }];
+        if (items.count >= 4096) break;
+    }
+    closedir(dir);
+    [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        if ([a[@"directory"] boolValue] != [b[@"directory"] boolValue])
+            return [a[@"directory"] boolValue] ? NSOrderedAscending : NSOrderedDescending;
+        return [a[@"name"] localizedStandardCompare:b[@"name"]];
+    }];
+    return items;
+}
+
++ (NSData *)readLinuxFile:(NSString *)linuxPath root:(NSString *)root maxBytes:(NSUInteger)maxBytes truncated:(BOOL *)truncated error:(NSError **)error {
+    if (truncated) *truncated = NO;
+    NSString *canonical = @"/";
+    NSURL *fileURL = LRResolveLinuxPathURL(linuxPath, root, &canonical, error);
+    if (!fileURL) return nil;
+    int fd = open(fileURL.fileSystemRepresentation, O_RDONLY);
+    if (fd < 0) {
+        if (error) *error = lrError(errno, [NSString stringWithFormat:@"Cannot open %@.", canonical]);
+        return nil;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        int saved = errno ?: EINVAL;
+        close(fd);
+        if (error) *error = lrError(saved, @"Only regular files can be previewed.");
+        return nil;
+    }
+    NSUInteger cap = maxBytes > 0 ? maxBytes : (2 * 1024 * 1024);
+    NSUInteger toRead = (NSUInteger)MIN((uint64_t)st.st_size, (uint64_t)cap);
+    if ((uint64_t)st.st_size > (uint64_t)cap && truncated) *truncated = YES;
+    NSMutableData *data = [NSMutableData dataWithLength:toRead];
+    size_t offset = 0;
+    while (offset < toRead) {
+        ssize_t n = read(fd, (uint8_t *)data.mutableBytes + offset, toRead - offset);
+        if (n <= 0) break;
+        offset += (size_t)n;
+    }
+    close(fd);
+    data.length = offset;
+    return data;
+}
+
++ (BOOL)writeLinuxFile:(NSString *)linuxPath data:(NSData *)data root:(NSString *)root error:(NSError **)error {
+    NSURL *fileURL = LRResolveLinuxPathURL(linuxPath, root, NULL, error);
+    if (!fileURL) return NO;
+    return [data writeToURL:fileURL options:NSDataWritingAtomic error:error];
+}
+
++ (BOOL)createLinuxDirectory:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error {
+    NSURL *dirURL = LRResolveLinuxPathURL(linuxPath, root, NULL, error);
+    if (!dirURL) return NO;
+    return [NSFileManager.defaultManager createDirectoryAtURL:dirURL withIntermediateDirectories:NO attributes:@{NSFilePosixPermissions: @0755} error:error];
+}
+
++ (BOOL)deleteLinuxItem:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error {
+    NSString *canonical = @"/";
+    NSURL *targetURL = LRResolveLinuxPathURL(linuxPath, root, &canonical, error);
+    if (!targetURL) return NO;
+    if ([canonical isEqualToString:@"/"]) {
+        if (error) *error = lrError(EPERM, @"Cannot delete the root directory.");
+        return NO;
+    }
+    return [NSFileManager.defaultManager removeItemAtURL:targetURL error:error];
+}
+
++ (NSURL *)exportLinuxFileForShare:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error {
+    NSURL *sourceURL = LRResolveLinuxPathURL(linuxPath, root, NULL, error);
+    if (!sourceURL) return nil;
+    NSString *name = sourceURL.lastPathComponent;
+    if (name.length == 0) {
+        if (error) *error = lrError(EINVAL, @"Invalid filename.");
+        return nil;
+    }
+    NSURL *stagingDir = [NSFileManager.defaultManager.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    if (![NSFileManager.defaultManager createDirectoryAtURL:stagingDir withIntermediateDirectories:YES attributes:nil error:error]) return nil;
+    NSURL *destURL = [stagingDir URLByAppendingPathComponent:name];
+    if (![NSFileManager.defaultManager copyItemAtURL:sourceURL toURL:destURL error:error]) {
+        [NSFileManager.defaultManager removeItemAtURL:stagingDir error:nil];
+        return nil;
+    }
+    return destURL;
+}
+
++ (BOOL)importFile:(NSURL *)source toLinuxDirectory:(NSString *)linuxDir root:(NSString *)root error:(NSError **)error {
+    NSURL *dirURL = LRResolveLinuxPathURL(linuxDir, root, NULL, error);
+    if (!dirURL) return NO;
+    NSString *leaf = source.lastPathComponent;
+    if (leaf.length == 0 || [leaf containsString:@"/"]) {
+        if (error) *error = lrError(EINVAL, @"Invalid source filename.");
+        return NO;
+    }
+    NSURL *destURL = [dirURL URLByAppendingPathComponent:leaf];
+    BOOL scoped = [source startAccessingSecurityScopedResource];
+    NSError *copyError = nil;
+    BOOL ok = NO;
+    if ([NSFileManager.defaultManager fileExistsAtPath:destURL.path]) {
+        copyError = lrError(EEXIST, @"A file with that name already exists in this folder.");
+    } else {
+        ok = [NSFileManager.defaultManager copyItemAtURL:source toURL:destURL error:&copyError];
+    }
+    if (scoped) [source stopAccessingSecurityScopedResource];
+    if (!ok && error) *error = copyError;
+    return ok;
 }
 
 #if TARGET_OS_SIMULATOR

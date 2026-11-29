@@ -208,6 +208,18 @@ void LRSetDatalessMaterialization(void);
 + (BOOL)importSharedFile:(NSURL *)source relative:(NSString *)relative root:(NSString *)root control:(LRTransferControl *)control error:(NSError **)error;
 + (NSURL * _Nullable)exportSharedItem:(NSString *)leaf relative:(NSString *)relative root:(NSString *)root control:(LRTransferControl *)control error:(NSError **)error;
 + (void)deleteExport:(NSURL *)url;
+// JIT workload tuning (applied before jit_init / jit_ios_acquire).
++ (NSDictionary<NSString *, NSNumber *> *)jitTuningOptions;
++ (void)setJITTuningOption:(NSString *)key enabled:(BOOL)enabled;
++ (void)applyJITTuningEnvironment;
+// Full Linux root filesystem browser (scoped strictly inside <root>/data).
++ (NSArray<NSDictionary *> * _Nullable)linuxDirectoryEntries:(NSString *)linuxPath root:(NSString *)root showHidden:(BOOL)showHidden error:(NSError **)error;
++ (NSData * _Nullable)readLinuxFile:(NSString *)linuxPath root:(NSString *)root maxBytes:(NSUInteger)maxBytes truncated:(BOOL * _Nullable)truncated error:(NSError **)error;
++ (BOOL)writeLinuxFile:(NSString *)linuxPath data:(NSData *)data root:(NSString *)root error:(NSError **)error;
++ (BOOL)createLinuxDirectory:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error;
++ (BOOL)deleteLinuxItem:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error;
++ (NSURL * _Nullable)exportLinuxFileForShare:(NSString *)linuxPath root:(NSString *)root error:(NSError **)error;
++ (BOOL)importFile:(NSURL *)source toLinuxDirectory:(NSString *)linuxDir root:(NSString *)root error:(NSError **)error;
 @end
 
 /// Posted on the main queue during a support installation. userInfo: title,
