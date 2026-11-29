@@ -106,6 +106,10 @@ struct fiber_block {
     // attempts for that slot.
     bool jump_ip_is_fake[2];
 #endif
+#ifdef ISH_JIT
+    uint16_t jit_hot_hits;
+    bool jit_deferred;
+#endif
     // blocks that jump to this block
     struct list jumps_from[2];
 

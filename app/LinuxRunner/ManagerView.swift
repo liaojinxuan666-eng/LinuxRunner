@@ -1863,6 +1863,7 @@ struct ExecutionEngineView: View {
                     LabeledRow("Debugger attached", (report["debugger"] as? Bool ?? false) ? "Yes" : "No")
                     LabeledRow("Guest blocks translated", "\((report["blocks"] as? NSNumber)?.uint64Value ?? 0)")
                     LabeledRow("Native code", "\((report["code_kb"] as? NSNumber)?.uint64Value ?? 0) KB")
+                    LabeledRow("Cold blocks filtered", "\((report["cold_skipped"] as? NSNumber)?.uint64Value ?? 0)")
                     LabeledRow("iOS", report["os"] as? String ?? "")
                 }
             } header: { Text("JIT Status") } footer: {
@@ -1884,6 +1885,7 @@ struct ExecutionEngineView: View {
                     jitToggle("Hot Loop Register Promotion", key: "loop")
                     jitToggle("Direct Block Chaining", key: "link")
                     jitToggle("Guest Register Pinning", key: "pin")
+                    jitToggle("Tiered Hot-Block I-Cache Filter", key: "hot_filter")
                 } header: {
                     Text("JIT Workload & Acceleration")
                 } footer: {

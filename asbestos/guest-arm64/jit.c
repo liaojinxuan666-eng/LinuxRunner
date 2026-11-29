@@ -1796,8 +1796,9 @@ static void emit_block_cache_lookup(struct em *e, unsigned *miss1, unsigned *mis
     put(e, 0xB9400000u | (11u << 5) | 11);                                       // ldr w11, [x11]
     put(e, 0x6B0C017Fu);                                                         // cmp w11, w12
     *miss1 = e->n; put(e, 0x54000001u);                                  // b.ne miss
-    // x9 = block_cache[(ip ^ (ip >> 12)) & 4095]
-    put(e, 0xCA4A314Bu);                                                         // eor x11, x10, x10, lsr #12
+    // x9 = block_cache[((ip >> 2) ^ (ip >> 14)) & 4095] (4x denser for 4-byte ARM64 insns)
+    put(e, 0xD342FD4Bu);                                                         // lsr x11, x10, #2
+    put(e, 0xCA4A396Bu);                                                         // eor x11, x11, x10, lsr #14
     put(e, 0x92402D6Bu);                                                         // and x11, x11, #0xfff
     emit_add_x2(e, 12, offsetof(struct tlb, block_cache) - offsetof(struct tlb, entries));
     put(e, 0xF86B7989u);                                                         // ldr x9, [x12, x11, lsl #3]
@@ -3730,9 +3731,82 @@ void jit_block_init(struct fiber_block *b) {
     b->jit_idx = 0;
 }
 
+// Tiered hot-block JIT filter: avoids filling the bounded JIT code region with
+// 1-shot cold startup code (KDE/apt/Python init) while promoting self-loops
+// immediately and hot blocks automatically after ISH_JIT_HOT_THRESHOLD runs.
+#define JIT_HOT_SLOTS 16384u
+static _Atomic uint8_t jit_hot_counts[JIT_HOT_SLOTS];
+static _Atomic uint64_t st_cold_skipped;
+
+static inline unsigned jit_hot_slot(uint64_t addr) {
+    return (unsigned)(((addr >> 2) ^ (addr >> 16)) & (JIT_HOT_SLOTS - 1u));
+}
+
+unsigned jit_hot_threshold(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *v = getenv("ISH_JIT_HOT_THRESHOLD");
+        cached = (v && *v) ? atoi(v) : 0;
+        if (cached < 0) cached = 0;
+        if (cached > 200) cached = 200;
+    }
+    return (unsigned)cached;
+}
+
+void jit_mark_hot(uint64_t addr) {
+    unsigned thr = jit_hot_threshold();
+    if (thr == 0) return;
+    atomic_store_explicit(&jit_hot_counts[jit_hot_slot(addr)], (uint8_t)thr, memory_order_relaxed);
+}
+
+uint64_t jit_cold_skipped_count(void) {
+    return atomic_load_explicit(&st_cold_skipped, memory_order_relaxed);
+}
+
+static bool jit_is_immediate_hot(const struct fiber_block *b, const struct jit_units *U) {
+    if (U->n == 0) return false;
+    // Promote self-loops (tight loops branching back to block start) on compile #1.
+    for (int i = 0; i < 2; i++) {
+        if (b->jump_ip[i] != NULL) {
+            uint64_t target = 0;
+            if (b->old_jump_ip[i] == (unsigned long)b->addr) return true;
+            (void)target;
+        }
+    }
+    // Check last unit branch target for backward branch inside same block.
+    const struct jit_unit *last = &U->u[U->n - 1];
+    uint32_t w = last->n ? last->w[last->n - 1] : 0;
+    if ((w & 0xFC000000u) == 0x14000000u) { // B imm26
+        int32_t imm = (int32_t)(w << 6) >> 4;
+        if (imm <= 0) return true;
+    } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) { // B.cond / CBZ / CBNZ
+        int32_t imm = ((int32_t)(w << 8) >> 13) * 4;
+        if (imm <= 0) return true;
+    } else if ((w & 0x7E000000u) == 0x36000000u) { // TBZ / TBNZ
+        int32_t imm = ((int32_t)(w << 13) >> 18) * 4;
+        if (imm <= 0) return true;
+    }
+    return false;
+}
+
 void jit_block(struct fiber_block *b, struct jit_units *U) {
     if (!U || U->n > JIT_MAX_UNITS)
         return;
+    b->jit_deferred = false;
+    b->jit_hot_hits = 0;
+    unsigned thr = jit_hot_threshold();
+    if (thr > 0 && !jit_is_immediate_hot(b, U)) {
+        unsigned slot = jit_hot_slot(b->addr);
+        uint8_t count = atomic_load_explicit(&jit_hot_counts[slot], memory_order_relaxed);
+        if (count < thr) {
+            if (count < 250) {
+                atomic_fetch_add_explicit(&jit_hot_counts[slot], 1, memory_order_relaxed);
+            }
+            b->jit_deferred = true;
+            atomic_fetch_add_explicit(&st_cold_skipped, 1, memory_order_relaxed);
+            return;
+        }
+    }
     // Diagnostics: ISH_JIT_BLOCK_LIMIT=N translates only the first N blocks
     // (the rest run as gadgets), for bisecting a faulty translation.
     static long limit = -2;

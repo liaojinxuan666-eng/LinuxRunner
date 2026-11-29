@@ -138,6 +138,9 @@ size_t jit_describe(char *buf, size_t size);
 // installed into block code streams (the dispatcher runs them whenever the
 // guest reaches those blocks) and native code bytes. Any pointer may be NULL.
 void jit_counters(uint64_t *blocks, uint64_t *segments, uint64_t *code_bytes);
+unsigned jit_hot_threshold(void);
+void jit_mark_hot(uint64_t addr);
+uint64_t jit_cold_skipped_count(void);
 // Writes to /proc/ish/jit: "off" / "on" stop / resume installing AOT images
 // in blocks compiled afterwards (for A/B timing on a device). -1: unknown.
 int jit_control(const char *cmd, size_t len);

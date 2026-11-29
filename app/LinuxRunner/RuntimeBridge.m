@@ -771,7 +771,8 @@ extern int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
     NSString *state,*detail;
 #ifdef LINUXRUNNER_JIT_BUILD
     uint64_t blocks=0,segments=0,bytes=0;jit_counters(&blocks,&segments,&bytes);
-    r[@"blocks"]=@(blocks);r[@"segments"]=@(segments);r[@"code_kb"]=@(bytes/1024);
+    uint64_t coldSkipped=jit_cold_skipped_count();
+    r[@"blocks"]=@(blocks);r[@"segments"]=@(segments);r[@"code_kb"]=@(bytes/1024);r[@"cold_skipped"]=@(coldSkipped);
     if(LRJITActive&&segments>0){state=@"JIT Active";detail=[NSString stringWithFormat:@"%@ · %llu guest blocks translated, %llu native segments installed, %llu KB generated code",LRJITDetail,blocks,segments,bytes/1024];}
     else if(LRJITActive){state=@"JIT Initializing";detail=[NSString stringWithFormat:@"%@ · code region verified (test code returned the expected value); no guest code translated yet — start or use Linux",LRJITDetail];}
     else if(activationQuarantined&&!LRJITLastFailure){state=@"JIT Failed";detail=[NSString stringWithFormat:@"A previous activation (%@) ended LinuxRunner; that method is disabled. Interpreter fallback active.",selectedPath];}
@@ -2227,11 +2228,12 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
         @"loop": @(flag(@"loop", YES)),
         @"link": @(flag(@"link", YES)),
         @"pin": @(flag(@"pin", YES)),
+        @"hot_filter": @(flag(@"hot_filter", YES)),
     };
 }
 
 + (void)setJITTuningOption:(NSString *)key enabled:(BOOL)enabled {
-    if (![@[@"pic", @"simd", @"loop", @"link", @"pin"] containsObject:key]) return;
+    if (![@[@"pic", @"simd", @"loop", @"link", @"pin", @"hot_filter"] containsObject:key]) return;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:[LRJITTuningPrefix stringByAppendingString:key]];
     [self applyJITTuningEnvironment];
 }
@@ -2244,6 +2246,7 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
     setenv("ISH_JIT_LOOP", [opts[@"loop"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_LINK", [opts[@"link"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_PIN", [opts[@"pin"] boolValue] ? "1" : "0", 1);
+    setenv("ISH_JIT_HOT_THRESHOLD", [opts[@"hot_filter"] boolValue] ? (lowRAM ? "8" : "4") : "0", 1);
     // Keep asbestos per-process translation cache bounded on 4 GB iPhones so
     // desktop sessions (KDE Plasma / Xorg) do not exhaust memory when JIT is on.
     setenv("ISH_CODE_CAP_MB", lowRAM ? "48" : "96", 0);

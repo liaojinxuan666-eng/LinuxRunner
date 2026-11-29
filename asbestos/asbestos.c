@@ -1187,7 +1187,13 @@ int fiber_enter(struct fiber_block *block, struct fiber_frame *frame, struct tlb
 static int cpu_single_step(struct cpu_state *cpu, struct tlb *tlb);
 
 static inline size_t fiber_cache_hash(addr_t ip) {
+#ifdef GUEST_ARM64
+    // ARM64 instructions are 4-byte aligned; shifting right by 2 utilizes 4x more
+    // intra-page block_cache slots (kept in sync with jit.c emit_block_cache_lookup).
+    return ((ip >> 2) ^ (ip >> 14)) & (FIBER_CACHE_SIZE - 1);
+#else
     return (ip ^ (ip >> 12)) & (FIBER_CACHE_SIZE - 1);
+#endif
 }
 
 static inline unsigned asbestos_invalidate_gen_load(struct asbestos *asbestos) {
@@ -1266,6 +1272,10 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 
     int interrupt = INT_NONE;
     int crash_retry_count = 0;
+    // 2-slot L0 victim cache absorbs direct-mapped block_cache collisions on
+    // indirect calls (BR/BLR) without taking asbestos->lock.
+    struct fiber_block *l0_victim[2] = {NULL, NULL};
+    unsigned l0_next = 0;
     while (interrupt == INT_NONE) {
         // Check if blocks were invalidated since last check (e.g. CoW by another thread).
         // This must be inside the loop, not just at function entry, because invalidation
@@ -1275,6 +1285,8 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
             memset(cache, 0, sizeof(tlb->block_cache));
             tlb->block_cache_gen = invalidate_gen;
             memset(frame->ret_cache, 0, sizeof(frame->ret_cache));
+            l0_victim[0] = NULL;
+            l0_victim[1] = NULL;
             // Any last_block pointer may now refer to a jetsam'd/stale fiber.
             // Drop it whenever invalidate_gen changes, just like other cache
             // invalidation paths below.
@@ -1314,25 +1326,62 @@ static int cpu_step_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
         struct fiber_block *block = cache[cache_index];
         ARM64_BLOCK_STAT_INC(arm64_block_stats_entries);
         if (block == NULL || block->addr != ip) {
-            ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_misses);
-            lock(&asbestos->lock);
-            block = fiber_lookup(asbestos, ip);
-            if (block == NULL) {
-                block = fiber_block_compile(ip, tlb);
-                if (block == NULL) {
-                    unlock(&asbestos->lock);
-                    interrupt = INT_OOM;
-                    break;
-                }
-                fiber_insert(asbestos, block);
+            struct fiber_block *evicted = block;
+            if (l0_victim[0] != NULL && l0_victim[0]->addr == ip && !l0_victim[0]->is_jetsam) {
+                block = l0_victim[0];
+                l0_victim[0] = evicted;
+                cache[cache_index] = block;
+                ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_hits);
+            } else if (l0_victim[1] != NULL && l0_victim[1]->addr == ip && !l0_victim[1]->is_jetsam) {
+                block = l0_victim[1];
+                l0_victim[1] = evicted;
+                cache[cache_index] = block;
+                ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_hits);
             } else {
-                TRACE("%d %08x --- missed cache\n", current_pid(), ip);
+                ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_misses);
+                lock(&asbestos->lock);
+                block = fiber_lookup(asbestos, ip);
+                if (block == NULL) {
+                    block = fiber_block_compile(ip, tlb);
+                    if (block == NULL) {
+                        unlock(&asbestos->lock);
+                        interrupt = INT_OOM;
+                        break;
+                    }
+                    fiber_insert(asbestos, block);
+                } else {
+                    TRACE("%d %08x --- missed cache\n", current_pid(), ip);
+                }
+                if (evicted != NULL && !evicted->is_jetsam) {
+                    l0_victim[l0_next & 1u] = evicted;
+                    l0_next++;
+                }
+                cache[cache_index] = block;
+                unlock(&asbestos->lock);
             }
-            cache[cache_index] = block;
-            unlock(&asbestos->lock);
         } else {
             ARM64_BLOCK_STAT_INC(arm64_block_stats_cache_hits);
         }
+#ifdef ISH_JIT
+        if (__builtin_expect(block->jit_deferred, 0)) {
+            unsigned thr = jit_hot_threshold();
+            if (thr > 0 && ++block->jit_hot_hits >= thr) {
+                block->jit_deferred = false;
+                jit_mark_hot(block->addr);
+                if (trylock(&asbestos->lock) == 0) {
+                    if (!block->is_jetsam) {
+                        fiber_block_retire(asbestos, block);
+                        cache[cache_index] = NULL;
+                        if (l0_victim[0] == block) l0_victim[0] = NULL;
+                        if (l0_victim[1] == block) l0_victim[1] = NULL;
+                        frame->last_block = NULL;
+                    }
+                    unlock(&asbestos->lock);
+                    continue;
+                }
+            }
+        }
+#endif
         struct fiber_block *last_block = frame->last_block;
         if (last_block != NULL &&
                 !last_block->is_jetsam && !block->is_jetsam &&
