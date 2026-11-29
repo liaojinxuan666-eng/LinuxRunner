@@ -13,7 +13,7 @@ on:
       jit:
         description: 'Build JIT-capable variant (LINUXRUNNER_JIT=YES)'
         required: false
-        default: false
+        default: true
         type: boolean
 
 concurrency:
@@ -48,11 +48,11 @@ jobs:
           LLD_BIN="$(brew --prefix lld)/bin"
           echo "$LLD_BIN" >> "$GITHUB_PATH"
           ln -sf "$LLD_BIN/ld.lld" /opt/homebrew/bin/ld.lld
-          "$LLD_BIN/ld.lld" --version
+          which ld.lld && ld.lld --version
 
       - name: Build unsigned IPA
         env:
-          LINUXRUNNER_JIT: ${{ inputs.jit && 'YES' || 'NO' }}
+          LINUXRUNNER_JIT: ${{ (github.event_name != 'workflow_dispatch' || inputs.jit) && 'YES' || 'NO' }}
         run: |
           chmod +x scripts/build-ipa.sh scripts/bootstrap-macos.sh app/xcode-meson.sh app/xcode-ninja.sh app/xcode-build-arm64.sh
           bash scripts/build-ipa.sh --unsigned
