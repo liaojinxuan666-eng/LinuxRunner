@@ -1160,7 +1160,7 @@ struct LinuxFileBrowserView: View {
 
     private func exportForShare(_ item: LinuxFileItem) {
         do {
-            let url = try LRRuntimeBridge.exportLinuxFileForShare(item.path, root: environment.rootfsName)
+            let url = try LRRuntimeBridge.exportLinuxFile(forShare: item.path, root: environment.rootfsName)
             share = ExportItem(url: url)
         } catch {
             errorMessage = error.localizedDescription
@@ -1283,7 +1283,7 @@ struct LinuxFilePreviewView: View {
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if textContent != nil && !truncated {
                     if isEditing {
-                        Button("Save") { saveText() }.bold()
+                        Button("Save") { saveText() }.font(.body.weight(.semibold))
                     } else {
                         Button("Edit") { isEditing = true }
                     }
