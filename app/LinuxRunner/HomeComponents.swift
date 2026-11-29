@@ -82,7 +82,7 @@ struct HomeTile: View {
         } else if large {
             HStack(spacing: 12) {
                 icon(size: 40)
-                Text(title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(title.count > 10 ? 2 : 1).minimumScaleFactor(0.85)
+                Text(title).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1).minimumScaleFactor(0.82)
                     .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold)).foregroundColor(Color(.tertiaryLabel))
@@ -269,7 +269,7 @@ struct DesktopPreviewCard: View {
                 Text(phase == .off ? "Tap to start Linux" : "Tap to start your desktop").font(.caption).foregroundColor(.white.opacity(0.7))
             }
             Spacer()
-        }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 30) }
+        }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 68) }
         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 }

@@ -9,7 +9,10 @@
 #include <arpa/inet.h>
 #include <netdb.h>
 #if !ISH_LINUX
+#include <limits.h>
 #include <mach/mach.h>
+#include <malloc/malloc.h>
+#include <sqlite3.h>
 #endif
 #import <SystemConfiguration/SystemConfiguration.h>
 #import "AboutViewController.h"
@@ -347,6 +350,8 @@ static int bootError;
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0"
 #if defined(GUEST_ARM64)
         "PYTHONMALLOC=malloc\0"
+        "MALLOC_ARENA_MAX=2\0"
+        "GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072\0"
 #endif
         ;
 #ifdef LINUXRUNNER
@@ -684,9 +689,11 @@ void NetworkReachabilityCallback(SCNetworkReachabilityRef target, SCNetworkReach
 
 - (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
 #if !ISH_LINUX
+    int freedSqlite = sqlite3_release_memory(INT_MAX);
+    malloc_zone_pressure_relief(NULL, 0);
     logHostMemory(@"memory warning");
 #ifdef LINUXRUNNER
-    [LRRuntimeBridge logCategory:@"MEMORY" event:@"memory warning received"];
+    [LRRuntimeBridge logCategory:@"MEMORY" event:[NSString stringWithFormat:@"memory warning received (reclaimed %d B SQLite cache)", freedSqlite]];
 #endif
 #endif
 }

@@ -840,6 +840,15 @@ struct ManagerView: View {
                     }
                     NavigationLink(destination: PackageView(environment: environment, manager: manager, run: run)) { Label("Apps & Packages", systemImage: "shippingbox") }
                     NavigationLink(destination: LinuxUsersView()) { Label("Linux Users", systemImage: "person.2") }
+                    if environment.distributionID == nil || environment.distributionID == "alpine" {
+                        Button {
+                            let script = "apk update && apk add --no-cache gcompat libc6-compat libstdc++ libgcc && ([ -e /lib64 ] || ln -s /lib /lib64) && echo && echo 'glibc compatibility layer (gcompat) is ready.'"
+                            let app = LinuxApplication(name: "Enable glibc Compatibility", command: "/bin/sh", arguments: ["-c", script], workingDirectory: environment.homePath)
+                            run(app)
+                        } label: {
+                            Label("Enable glibc Compatibility (gcompat)", systemImage: "puzzlepiece.extension")
+                        }
+                    }
                 }
                 NavigationLink(destination: files(environment)) { Label("Files", systemImage: "folder") }
                 NavigationLink(destination: StorageManagementView(environments: manager.environments)) { Label("Storage", systemImage: "internaldrive") }

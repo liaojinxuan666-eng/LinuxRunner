@@ -10,6 +10,11 @@ enum FedoraImage {
     static let version = "44"
     static let filename = "Fedora-WSL-Base-44-1.7.aarch64.wsl"
     static let url = URL(string: "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Container/aarch64/images/" + filename)!
+    static let mirrors: [URL] = [
+        url,
+        URL(string: "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/44/Container/aarch64/images/" + filename)!,
+        URL(string: "https://mirrors.ustc.edu.cn/fedora/releases/44/Container/aarch64/images/" + filename)!,
+    ]
     static let bytes: Int64 = 148_781_265
     static let sha256 = "1a3220262dc918b07d08410278205fb35e92c28a53455382028eea1a980476ee"
 
@@ -41,10 +46,17 @@ private final class FedoraCancellation: @unchecked Sendable {
 // Keep only complete ranges across attempts. Fedora's release endpoint supports
 // byte ranges, and the final signed size and SHA-256 still govern publication.
 enum FedoraImageDownload {
-    private static let chunkSize: Int64 = 4 * 1024 * 1024
+    private static let chunkSize: Int64 = 8 * 1024 * 1024
 
     static func fetch(from source: URL, bytes: Int64, to partial: URL, distributionName: String = "Fedora",
                       progress: @Sendable (Int64, Bool) -> Void) async throws {
+        try await fetch(from: [source], bytes: bytes, to: partial, distributionName: distributionName, progress: progress)
+    }
+
+    static func fetch(from sources: [URL], bytes: Int64, to partial: URL, distributionName: String = "Fedora",
+                      progress: @Sendable (Int64, Bool) -> Void) async throws {
+        guard !sources.isEmpty else { throw FedoraInstallError.failure("No download mirrors configured for \(distributionName).") }
+        var activeMirrorIndex = 0
         let fm = FileManager.default
         let configuration = URLSessionConfiguration.ephemeral
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -68,11 +80,30 @@ enum FedoraImageDownload {
         while offset < bytes {
             try Task.checkCancellation()
             let end = min(offset + chunkSize, bytes) - 1
-            var request = URLRequest(url: source)
-            request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
-            request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-            let (file, response) = try await fetchRange(request, using: session, distributionName: distributionName) {
-                progress(offset, true)
+            var fetched: (URL, HTTPURLResponse)?
+            var lastError: Error?
+            for mirrorAttempt in 0..<sources.count {
+                let candidateIdx = (activeMirrorIndex + mirrorAttempt) % sources.count
+                var request = URLRequest(url: sources[candidateIdx])
+                request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
+                request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+                do {
+                    let result = try await fetchRange(request, using: session, distributionName: distributionName) {
+                        progress(offset, true)
+                    }
+                    if result.1.statusCode == 206 || result.1.statusCode == 200 {
+                        activeMirrorIndex = candidateIdx
+                        fetched = result
+                        break
+                    }
+                    try? fm.removeItem(at: result.0)
+                    lastError = FedoraInstallError.failure("The \(distributionName) server returned HTTP \(result.1.statusCode).")
+                } catch {
+                    lastError = error
+                }
+            }
+            guard let (file, response) = fetched else {
+                throw lastError ?? FedoraInstallError.failure("All \(distributionName) mirrors failed. Tap Try Again to resume.")
             }
             defer { try? fm.removeItem(at: file) }
             try Task.checkCancellation()
@@ -174,7 +205,7 @@ enum FedoraImageDownload {
                     try Task.checkCancellation()
                     message = "Downloading Fedora Linux 44 ARM64"
                     let partial = cache.appendingPathComponent(FedoraImage.filename + ".partial")
-                    try await FedoraImageDownload.fetch(from: FedoraImage.url, bytes: FedoraImage.bytes, to: partial) { offset, retrying in
+                    try await FedoraImageDownload.fetch(from: FedoraImage.mirrors, bytes: FedoraImage.bytes, to: partial) { offset, retrying in
                         Task { @MainActor in
                             guard self.running, !token.check(), self.fraction < 0.7 else { return }
                             self.fraction = max(self.fraction, Double(offset) / Double(FedoraImage.bytes) * 0.7)

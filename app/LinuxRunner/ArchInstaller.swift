@@ -25,7 +25,7 @@ enum AlarmSignature {
     /// Public-key packet body (tag 6), from the archlinuxarm-keyring package.
     static let keyPacket = "BFLbBPMBEADNB2XChJQplQwbAcl8wkhsPZOozGhxUYO+BVEF5vKjxcNzeR57cjj1veSw4aMmEv03MkBHi9Kyyk2wKUkFHuTx4DA5ZxnTt+2ScEezEFcmEoLsRYideQ35tYWaFjpjZDLbR4bp0EumCi8zvxwQhXl1y4mRZtBCX8z4otdgXk8dBUSJJsHgJsmRobzNrBDGEr55nNbT88BxVcG39idEb/VOOqS24rogNJvkQUdRwmu8BGbSWI/IaLB0Wc3cMEMYCf5TjEwS9HsSvUOmdWE6RWibpnaQp9/CC2PHjP1QnXby3b1tA4nNm3IkP8HqwpeIrSL3hXSGKMn3r8D/Sil1kfU1U5nll0yk1hFoAfVK4AWEvcXHqy3BwDYa1iyiiqGxmNRyiK68EZlc20uGjG/GsNJx+/tAqWTOW8sJJrp+YGT/07uH2iRPivjWAetgih6xlmbbkskKm4hQI+sozWFObQzPe9R1lNLfncGXxxOWkkvGlbdZVXYnPSKf6dF+H+lZLjSvhRznTlz+jM/Ou/9bmzf0kvJt6fOI4aR8ZeseXEJfxpA0BdbxarjPUrPj9XVLu75bFXMzeRIEW3zLd9OiHAnxfLlm/WDwc0zYjJIyU0V/KVhYx7KqmNlD5zpg4gIh+n53OpSZPsLCWxwa/5y8w8HLOEpZRB/N6ocmzISSiqWUlwARAQAB"
 
-    struct Key { let secKey: SecKey; let modulusBytes: Int }
+    struct Key: @unchecked Sendable { let secKey: SecKey; let modulusBytes: Int }
 
     static func key() throws -> Key {
         guard let body = Data(base64Encoded: keyPacket), body.count > 10, body[0] == 4, body[5] == 1 else { throw ArchInstallError.failure("Embedded Arch Linux ARM key is malformed.") }
@@ -196,7 +196,13 @@ private final class ArchCancellation: @unchecked Sendable {
 }
 
 @MainActor final class ArchInstaller: ObservableObject {
-    static let mirrors = ["https://fl.us.mirror.archlinuxarm.org/aarch64", "https://de.mirror.archlinuxarm.org/aarch64", "https://eu.mirror.archlinuxarm.org/aarch64"]
+    static let mirrors = [
+        "https://fl.us.mirror.archlinuxarm.org/aarch64",
+        "https://de.mirror.archlinuxarm.org/aarch64",
+        "https://eu.mirror.archlinuxarm.org/aarch64",
+        "https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/aarch64",
+        "https://mirrors.ustc.edu.cn/archlinuxarm/aarch64",
+    ]
     @Published var message = "Arch Linux ARM (aarch64) · official signed packages · experimental"
     @Published var fraction = 0.0 { didSet { if let longTask { LongTaskCenter.shared.update(longTask, detail: message, fraction: fraction) } } }
     private var longTask: String?
@@ -254,27 +260,58 @@ private final class ArchCancellation: @unchecked Sendable {
                 let order = try ArchResolver.resolve(packages, wanted: ArchResolver.basePackages)
                 let total = order.reduce(Int64(0)) { $0 + $1.compressedSize }
                 DiagnosticCenter.installer(2, message: "stage=arch_resolve packages=\(order.count) download_bytes=\(total)")
-                var paths: [String] = [], names: [String] = [], descriptions: [String] = []
+                var paths = Array(repeating: "", count: order.count)
+                var names = Array(repeating: "", count: order.count)
+                var descriptions = Array(repeating: "", count: order.count)
                 var done: Int64 = 0
-                for (index, package) in order.enumerated() {
-                    try Task.checkCancellation(); if token.check() { throw CancellationError() }
-                    guard package.filename.hasSuffix(".pkg.tar.xz"), !package.filename.contains("/"), package.sha256.count == 64,
-                          let sig = Data(base64Encoded: (package.fields["PGPSIG"] ?? []).joined()) else {
-                        throw ArchInstallError.failure("Unsupported or unsigned package entry: \(package.name)")
+                var completed = 0
+                let maxConcurrent = 5
+                try await withThrowingTaskGroup(of: (Int, String, String, String, String, Int64).self) { group in
+                    var nextIndex = 0
+                    func enqueue(_ index: Int) throws {
+                        let package = order[index]
+                        guard package.filename.hasSuffix(".pkg.tar.xz"), !package.filename.contains("/"), package.sha256.count == 64,
+                              let sig = Data(base64Encoded: (package.fields["PGPSIG"] ?? []).joined()) else {
+                            throw ArchInstallError.failure("Unsupported or unsigned package entry: \(package.name)")
+                        }
+                        let destination = cache.appendingPathComponent(package.filename)
+                        let desc = package.localDescription(explicit: ArchResolver.basePackages.contains(package.name))
+                        let localName = "\(package.name)-\(package.version)"
+                        let repoPath = "\(package.repository)/\(package.filename)"
+                        let expectedSHA = package.sha256
+                        let pkgName = package.name
+                        let pkgVersion = package.version
+                        let pkgSize = package.compressedSize
+                        group.addTask {
+                            try Task.checkCancellation()
+                            if token.check() { throw CancellationError() }
+                            if (try? DebianInstaller.sha256(destination)) != expectedSHA {
+                                try await Self.fetch(repoPath, to: destination)
+                            }
+                            let sha = try DebianInstaller.sha256(destination)
+                            guard sha == expectedSHA else { throw ArchInstallError.failure("Integrity verification failed for \(pkgName): SHA-256 mismatch.") }
+                            try AlarmSignature.verify(file: destination, signature: sig, key: key)
+                            DiagnosticCenter.installer(2, message: "stage=arch_verify package=\(pkgName) version=\(pkgVersion) sha256=\(sha) signature=PASS")
+                            return (index, pkgName, destination.path, localName, desc, pkgSize)
+                        }
                     }
-                    message = "Downloading/verifying \(package.name) (\(index + 1)/\(order.count))"
-                    fraction = total > 0 ? Double(done) / Double(total) * 0.6 : 0
-                    let destination = cache.appendingPathComponent(package.filename)
-                    if (try? DebianInstaller.sha256(destination)) != package.sha256 {
-                        try await Self.fetch("\(package.repository)/\(package.filename)", to: destination)
+                    while nextIndex < min(maxConcurrent, order.count) {
+                        try enqueue(nextIndex)
+                        nextIndex += 1
                     }
-                    let sha = try DebianInstaller.sha256(destination)
-                    guard sha == package.sha256 else { throw ArchInstallError.failure("Integrity verification failed for \(package.name): SHA-256 mismatch.") }
-                    try await Task.detached(priority: .utility) { try AlarmSignature.verify(file: destination, signature: sig, key: key) }.value
-                    DiagnosticCenter.installer(2, message: "stage=arch_verify package=\(package.name) version=\(package.version) sha256=\(sha) signature=PASS")
-                    paths.append(destination.path); names.append("\(package.name)-\(package.version)")
-                    descriptions.append(package.localDescription(explicit: ArchResolver.basePackages.contains(package.name)))
-                    done += package.compressedSize
+                    while let (index, pkgName, path, localName, desc, pkgSize) = try await group.next() {
+                        paths[index] = path
+                        names[index] = localName
+                        descriptions[index] = desc
+                        done += pkgSize
+                        completed += 1
+                        message = "Downloading/verifying \(pkgName) (\(completed)/\(order.count))"
+                        fraction = total > 0 ? Double(done) / Double(total) * 0.6 : 0
+                        if nextIndex < order.count {
+                            try enqueue(nextIndex)
+                            nextIndex += 1
+                        }
+                    }
                 }
                 let root = UUID().uuidString.lowercased()
                 let archive = temporary.appendingPathComponent("\(root).tar.gz")

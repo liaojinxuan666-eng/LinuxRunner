@@ -5,6 +5,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 #include "kernel/errno.h"
 #include "debug.h"
@@ -491,9 +494,25 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
     //    process crashes (like FULL) but skips an fsync per commit,
     //    cheap when fakefs writes are infrequent.
     //  - PRAGMA temp_store=MEMORY: keeps sort/temp tables off disk.
-    static const char *tuning[] = {
-        "pragma mmap_size=268435456",   // 256 MB
-        "pragma cache_size=-65536",     // 64 MB in-process page cache
+    // Scale SQLite mmap/page-cache budgets to host RAM to reduce iOS Jetsam pressure.
+    const char *mmap_pragma = "pragma mmap_size=134217728";   // 128 MB default
+    const char *cache_pragma = "pragma cache_size=-32768";    // 32 MB default
+#ifdef __APPLE__
+    uint64_t phys_mem = 0;
+    size_t phys_len = sizeof(phys_mem);
+    if (sysctlbyname("hw.memsize", &phys_mem, &phys_len, NULL, 0) == 0 && phys_mem > 0) {
+        if (phys_mem <= 4ULL * 1024 * 1024 * 1024) {
+            mmap_pragma = "pragma mmap_size=67108864";        // 64 MB on <= 4 GB devices
+            cache_pragma = "pragma cache_size=-16384";        // 16 MB page cache
+        } else if (phys_mem >= 7ULL * 1024 * 1024 * 1024) {
+            mmap_pragma = "pragma mmap_size=268435456";       // 256 MB on >= 8 GB devices
+            cache_pragma = "pragma cache_size=-49152";        // 48 MB page cache
+        }
+    }
+#endif
+    const char *tuning[] = {
+        mmap_pragma,
+        cache_pragma,
         "pragma synchronous=NORMAL",
         "pragma temp_store=MEMORY",
     };

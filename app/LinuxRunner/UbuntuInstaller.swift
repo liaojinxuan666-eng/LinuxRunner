@@ -7,6 +7,11 @@ enum UbuntuImage {
     static let version = "24.04.5"
     static let filename = "ubuntu-base-24.04.5-base-arm64.tar.gz"
     static let url = URL(string: "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/" + filename)!
+    static let mirrors: [URL] = [
+        url,
+        URL(string: "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/" + filename)!,
+        URL(string: "https://mirrors.ustc.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/" + filename)!,
+    ]
     static let bytes: Int64 = 29_936_675
     static let sha256 = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
 
@@ -91,7 +96,7 @@ private final class UbuntuCancellation: @unchecked Sendable {
                 if !valid {
                     message = "Downloading Ubuntu Linux \(UbuntuImage.version) ARM64"
                     let partial = cache.appendingPathComponent(UbuntuImage.filename + ".partial")
-                    try await FedoraImageDownload.fetch(from: UbuntuImage.url, bytes: UbuntuImage.bytes, to: partial, distributionName: "Ubuntu") { offset, retrying in
+                    try await FedoraImageDownload.fetch(from: UbuntuImage.mirrors, bytes: UbuntuImage.bytes, to: partial, distributionName: "Ubuntu") { offset, retrying in
                         Task { @MainActor in
                             guard self.running, !token.check(), self.fraction < 0.7 else { return }
                             self.fraction = max(self.fraction, Double(offset) / Double(UbuntuImage.bytes) * 0.7)

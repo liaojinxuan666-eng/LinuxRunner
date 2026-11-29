@@ -178,8 +178,9 @@ package_error:
     CONFIG("etc/passwd","root:x:0:0:root:/root:/bin/bash\n_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\n",0644);
     CONFIG("etc/group","root:x:0:\nusers:x:100:\nnogroup:x:65534:\n",0644);CONFIG("etc/shadow","root:*:20000:0:99999:7:::\n",0600);
     CONFIG("etc/apt/sources.list","deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main\ndeb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://security.debian.org/debian-security trixie-security main\n",0644);
+    CONFIG("etc/profile.d/linuxrunner-glibc.sh","export MALLOC_ARENA_MAX=2\nexport GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072\nexport LANG=${LANG:-C.UTF-8}\n",0644);
     CONFIG("usr/sbin/policy-rc.d","#!/bin/sh\n# No service manager/kernel is booted in this userspace environment.\nexit 101\n",0755);
-    CONFIG("usr/lib/linuxrunner/initialize-debian.sh","#!/bin/sh\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\nmkdir -p /tmp /run /proc /dev /root /usr/local /var/lib/linuxrunner /var/lib/dpkg/updates /var/lib/apt/lists/partial /var/cache/apt/archives/partial\nchmod 1777 /tmp\nif [ ! -f /var/lib/linuxrunner/initialized ]; then\n if [ ! -f /var/lib/linuxrunner/accounts-initialized ]; then\n cp /usr/share/base-passwd/passwd.master /etc/passwd\n cp /usr/share/base-passwd/group.master /etc/group\n if ! grep -q '^_apt:' /etc/passwd; then\n printf '_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\\n' >>/etc/passwd\n fi\n touch /var/lib/linuxrunner/accounts-initialized\n fi\n echo 'DEBIAN_INIT: configuring authenticated official packages'\n dpkg --configure -a\n update-ca-certificates\n touch /var/lib/linuxrunner/initialized\n echo 'DEBIAN_INIT: PASS'\nfi\n",0755);
+    CONFIG("usr/lib/linuxrunner/initialize-debian.sh","#!/bin/sh\nset -eu\nexport DEBIAN_FRONTEND=noninteractive\nmkdir -p /tmp /run /proc /dev /root /usr/local /var/lib/linuxrunner /var/lib/dpkg/updates /var/lib/apt/lists/partial /var/cache/apt/archives/partial\nchmod 1777 /tmp\nif [ ! -f /var/lib/linuxrunner/initialized ]; then\n if [ ! -f /var/lib/linuxrunner/accounts-initialized ]; then\n cp /usr/share/base-passwd/passwd.master /etc/passwd\n cp /usr/share/base-passwd/group.master /etc/group\n if ! grep -q '^_apt:' /etc/passwd; then\n printf '_apt:x:100:65534::/nonexistent:/usr/sbin/nologin\\n' >>/etc/passwd\n fi\n touch /var/lib/linuxrunner/accounts-initialized\n fi\n echo 'DEBIAN_INIT: configuring authenticated official packages'\n export MALLOC_ARENA_MAX=2\n export GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072\n dpkg --configure -a\n ldconfig || true\n update-ca-certificates\n touch /var/lib/linuxrunner/initialized\n echo 'DEBIAN_INIT: PASS'\nfi\n",0755);
     CONFIG("usr/lib/linuxrunner/init.sh","#!/bin/sh\n/usr/lib/linuxrunner/initialize-debian.sh >/var/log/linuxrunner-initialize.log 2>&1\nwhile :; do sleep 3600; done\n",0755);
 done:
     if(!s->result&&cancelled(s)) { /* cancellation recorded above */ }
@@ -305,6 +306,7 @@ package_error:
     ARCH_CONFIG("etc/hostname", "linuxrunner\n", 0644);
     ARCH_CONFIG("etc/hosts", "127.0.0.1 localhost linuxrunner\n::1 localhost\n", 0644);
     ARCH_CONFIG("etc/resolv.conf", "nameserver 1.1.1.1\nnameserver 8.8.8.8\n", 0644);
+    ARCH_CONFIG("etc/profile.d/linuxrunner-glibc.sh", "export MALLOC_ARENA_MAX=2\nexport GLIBC_TUNABLES=glibc.malloc.trim_threshold=131072\nexport LANG=${LANG:-C.UTF-8}\n", 0644);
     // First boot: what pacman's install scripts and ALPM hooks would have done
     // (no package manager ran while assembling), then the pacman keyring.
     ARCH_CONFIG("usr/lib/linuxrunner/initialize-arch.sh",
@@ -340,6 +342,8 @@ package_error:
         "# the list is still the packaged default.\n"
         "if [ \"$(grep -c '^Server' /etc/pacman.d/mirrorlist)\" = 1 ] && grep -q '^Server = http://mirror.archlinuxarm.org/' /etc/pacman.d/mirrorlist; then\n"
         " for m in dk.mirror de.mirror fl.us.mirror eu.mirror; do echo \"Server = http://$m.archlinuxarm.org/\\$arch/\\$repo\"; done >> /etc/pacman.d/mirrorlist\n"
+        " echo \"Server = https://mirrors.tuna.tsinghua.edu.cn/archlinuxarm/\\$arch/\\$repo\" >> /etc/pacman.d/mirrorlist\n"
+        " echo \"Server = https://mirrors.ustc.edu.cn/archlinuxarm/\\$arch/\\$repo\" >> /etc/pacman.d/mirrorlist\n"
         "fi\n"
         "echo 'ARCH_INIT: certificates and pacman keyring'\n"
         "update-ca-trust >/dev/null 2>&1\n"

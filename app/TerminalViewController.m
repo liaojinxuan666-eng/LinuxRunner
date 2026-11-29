@@ -598,9 +598,9 @@ session_failed:
 // Adapts automatically to Light/Dark appearance, provides light haptic feedback,
 // Cobalt-tinted Ctrl/Alt latch pills, long-press auto-repeat on arrows, and a
 // compact symbol & clipboard menu to preserve maximum terminal viewport height.
-- (UIView *)linuxKeyBar {
+- (UIInputView *)linuxKeyBar {
     static const void *key = &key;
-    UIView *bar = objc_getAssociatedObject(self, key);
+    UIInputView *bar = objc_getAssociatedObject(self, key);
     if (bar) return bar;
 
     UIInputView *inputBar = [[UIInputView alloc] initWithFrame:CGRectMake(0, 0, 320, 44) inputViewStyle:UIInputViewStyleKeyboard];
@@ -673,11 +673,11 @@ session_failed:
                 [UIAction actionWithTitle:@"\\   Backslash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"\\"]; }],
             ]];
             UIMenu *navMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[
-                [UIAction actionWithTitle:@"Home" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[H"]; }],
-                [UIAction actionWithTitle:@"End" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[F"]; }],
-                [UIAction actionWithTitle:@"Page Up" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[5~"]; }],
-                [UIAction actionWithTitle:@"Page Down" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[6~"]; }],
-                [UIAction actionWithTitle:@"Ctrl + C (Interrupt)" image:[UIImage systemImageNamed:@"stop.circle"] identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@""]; }],
+                [UIAction actionWithTitle:@"Home" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"\x1b[H"]; }],
+                [UIAction actionWithTitle:@"End" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"\x1b[F"]; }],
+                [UIAction actionWithTitle:@"Page Up" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"\x1b[5~"]; }],
+                [UIAction actionWithTitle:@"Page Down" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"\x1b[6~"]; }],
+                [UIAction actionWithTitle:@"Ctrl + C (Interrupt)" image:[UIImage systemImageNamed:@"stop.circle"] identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"\x03"]; }],
             ]];
             b.menu = [UIMenu menuWithTitle:@"" children:@[symbolsMenu, navMenu]];
             b.showsMenuAsPrimaryAction = YES;
@@ -802,7 +802,7 @@ session_failed:
         [self _styleLatchButton:button];
         return;
     }
-    NSDictionary *sequences = @{@"ESC": @"", @"TAB": @"	", @"HOME": @"[H", @"END": @"[F", @"PGUP": @"[5~", @"PGDN": @"[6~"};
+    NSDictionary *sequences = @{@"ESC": @"\x1b", @"TAB": @"\t", @"HOME": @"\x1b[H", @"END": @"\x1b[F", @"PGUP": @"\x1b[5~", @"PGDN": @"\x1b[6~"};
     if ([@[@"↑", @"↓", @"←", @"→"] containsObject:label]) [self _emitDirectionLabel:label];
     else if (sequences[label]) [self.terminal sendInput:[sequences[label] dataUsingEncoding:NSUTF8StringEncoding]];
     else [self pressKey:label];
