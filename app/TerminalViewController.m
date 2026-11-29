@@ -665,14 +665,14 @@ session_failed:
             [b setTitleColor:UIColor.labelColor forState:UIControlStateNormal];
             b.accessibilityLabel = @"Symbols and Navigation";
             __weak typeof(self) weak = self;
-            UIMenu *symbolsMenu = [UIMenu menuWithTitle:@"" options:UIMenuOptionsDisplayInline children:@[
+            UIMenu *symbolsMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[
                 [UIAction actionWithTitle:@"/   Slash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"/"]; }],
                 [UIAction actionWithTitle:@"-   Dash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"-"]; }],
                 [UIAction actionWithTitle:@"~   Tilde" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"~"]; }],
                 [UIAction actionWithTitle:@"|   Pipe" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"|"]; }],
                 [UIAction actionWithTitle:@"\\   Backslash" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendAccessoryKey:@"\\"]; }],
             ]];
-            UIMenu *navMenu = [UIMenu menuWithTitle:@"" options:UIMenuOptionsDisplayInline children:@[
+            UIMenu *navMenu = [UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[
                 [UIAction actionWithTitle:@"Home" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[H"]; }],
                 [UIAction actionWithTitle:@"End" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[F"]; }],
                 [UIAction actionWithTitle:@"Page Up" image:nil identifier:nil handler:^(UIAction *a) { [weak _sendEscapeSequence:@"[5~"]; }],
