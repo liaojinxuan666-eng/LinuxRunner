@@ -1346,7 +1346,7 @@ struct LinuxFilePreviewView: View {
 
     private func exportFile() {
         do {
-            let url = try LRRuntimeBridge.exportLinuxFileForShare(item.path, root: environment.rootfsName)
+            let url = try LRRuntimeBridge.exportLinuxFile(forShare: item.path, root: environment.rootfsName)
             share = ExportItem(url: url)
         } catch {
             errorMessage = error.localizedDescription
