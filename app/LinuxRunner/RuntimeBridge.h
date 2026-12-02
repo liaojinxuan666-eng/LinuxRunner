@@ -225,6 +225,10 @@ void LRSetDatalessMaterialization(void);
 + (BOOL)syncSystemProxy:(NSString *)root error:(NSError **)error;
 // Instant APFS copy-on-write distribution snapshot clone.
 + (NSString * _Nullable)cloneDistributionRoot:(NSString *)sourceRoot error:(NSError **)error;
+// Phase 1 Native ARM64 CPU Passthrough (16 KB ELF direct execution for Debian/Fedora ARM64).
++ (BOOL)nativeCPUEnabled;
++ (void)setNativeCPUEnabled:(BOOL)enabled;
++ (NSDictionary<NSString *, NSNumber *> *)nativeCPUStatus;
 @end
 
 /// Posted on the main queue during a support installation. userInfo: title,

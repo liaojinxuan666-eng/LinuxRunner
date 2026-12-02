@@ -4,6 +4,7 @@
 #include <string.h>
 #include <time.h>
 #include "kernel/calls.h"
+#include "kernel/native_cpu.h"
 #include "kernel/task.h"
 #include "kernel/guest_profile.h"
 #include "kernel/memory.h"
@@ -398,13 +399,20 @@ void task_run_current() {
         if (self->mem == NULL) {
             pthread_exit(NULL);
         }
-        read_wrlock_yield_to_writers(&self->mem->lock);
-        tlb_refresh(tlb, &self->mem->mmu);
-        guest_profile_state(1);
-        int interrupt = cpu_run_to_interrupt(cpu, tlb);
-        guest_profile_state(2);
-        read_wrunlock(&self->mem->lock);
-        asbestos_collect(self->mem->mmu.asbestos);
+        int interrupt;
+        if (self->mm && self->mm->native_ctx) {
+            guest_profile_state(1);
+            interrupt = native_cpu_run_to_interrupt(cpu);
+            guest_profile_state(2);
+        } else {
+            read_wrlock_yield_to_writers(&self->mem->lock);
+            tlb_refresh(tlb, &self->mem->mmu);
+            guest_profile_state(1);
+            interrupt = cpu_run_to_interrupt(cpu, tlb);
+            guest_profile_state(2);
+            read_wrunlock(&self->mem->lock);
+            asbestos_collect(self->mem->mmu.asbestos);
+        }
         handle_interrupt(interrupt);
     }
 

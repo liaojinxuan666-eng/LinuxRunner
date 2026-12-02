@@ -43,6 +43,7 @@ struct mm {
     struct fd *exefile;
     struct shm_attach *sysv_shm; // Private list protected by mem.lock.
     atomic_uint dumpable; // Linux inspection/core-dump policy; shared by CLONE_VM.
+    void *native_ctx;     // Non-NULL when running 1:1 native ARM64 CPU passthrough.
 };
 
 // Create a new address space

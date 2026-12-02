@@ -145,6 +145,8 @@ if get_option('kernel') == 'ish'
         'kernel/native_fs.c',
         'kernel/native_cancel.c',
         'kernel/native_io.c',
+        'kernel/native_cpu.c',
+        'kernel/native_cpu_trampoline.S',
 
         'kernel/fs.c',
         'kernel/filecaps.c',

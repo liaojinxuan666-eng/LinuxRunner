@@ -22,6 +22,7 @@
 #include "kernel/vdso.h"
 #include "kernel/mm.h"
 #include "kernel/native_offload.h"
+#include "kernel/native_cpu.h"
 #if defined(__APPLE__)
 // Declared here: <sys/sysctl.h> pulls in Darwin's <sys/proc.h>, whose P_EXEC
 // would replace the runtime's page flag of the same name (kernel/memory.h).
@@ -537,6 +538,9 @@ static inline int user_memset(addr_t start, byte_t val, dword_t len) {
 }
 
 static int format_exec(struct fd *fd, const char *file, struct exec_args argv, struct exec_args envp, struct exec_ids ids) {
+    int native_err = native_cpu_exec_try(fd, file, argv.count, argv.args, envp.count, envp.args, ids.euid, ids.egid, ids.secure);
+    if (native_err != NATIVE_CPU_FALLBACK)
+        return native_err;
     int err = elf_exec(fd, file, argv, envp, ids);
     if (err != _ENOEXEC)
         return err;

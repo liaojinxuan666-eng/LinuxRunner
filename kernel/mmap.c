@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #include "debug.h"
 #include "kernel/calls.h"
+#include "kernel/native_cpu.h"
 #include "fs/dmabuf.h"
 #include "kernel/errno.h"
 #include "kernel/task.h"
@@ -50,6 +51,7 @@ struct mm *mm_new() {
     mm->start_brk = mm->brk = 0; // should get overwritten by exec
     mm->exefile = NULL;
     mm->sysv_shm = NULL;
+    mm->native_ctx = NULL;
     atomic_init(&mm->dumpable, 1);
     mm->refcount = 1;
     return mm;
@@ -72,6 +74,7 @@ struct mm *mm_copy(struct mm *mm) {
         mm_release(new_mm);
         return NULL;
     }
+    new_mm->native_ctx = mm->native_ctx ? native_cpu_mm_copy(mm->native_ctx) : NULL;
     pt_copy_on_write(&mm->mem, &new_mm->mem, 0, MEM_PAGES);
     write_wrunlock(&mm->mem.lock);
     return new_mm;
@@ -92,6 +95,7 @@ void mm_retain(struct mm *mm) {
 void mm_release(struct mm *mm) {
     if (--mm->refcount == 0) {
         ipc_shm_mm_release(mm);
+        if (mm->native_ctx != NULL) { native_cpu_mm_free(mm->native_ctx); mm->native_ctx = NULL; }
         if (mm->exefile != NULL)
             fd_close(mm->exefile);
         mem_destroy(&mm->mem);
@@ -255,6 +259,7 @@ static addr_t do_mmap(addr_t addr, uint64_t len, dword_t prot, dword_t flags, fd
 }
 
 static addr_t mmap_common(addr_t addr, dword_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
+    if (current->mm && current->mm->native_ctx) return native_cpu_mmap(current->mm, addr, len, prot, flags, fd_no, offset);
     STRACE("mmap(0x%llx, 0x%x, 0x%x, 0x%x, %d, 0x%llx)", (unsigned long long)addr, len, prot, flags, fd_no, (unsigned long long)offset);
     if (len == 0)
         return _EINVAL;
@@ -309,6 +314,7 @@ addr_t sys_mmap(addr_t args_addr) {
 
 int_t sys_munmap(addr_t addr, addr_t len) {
     STRACE("munmap(0x%llx, 0x%llx)", (unsigned long long)addr, (unsigned long long)len);
+    if (current->mm && current->mm->native_ctx) return native_cpu_munmap(current->mm, addr, len);
     pages_t pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
     if (PGOFFSET(addr) != 0)
         return _EINVAL;
@@ -473,6 +479,7 @@ out:
 }
 
 int_t sys_mprotect(addr_t addr, addr_t len, int_t prot) {
+    if (current->mm && current->mm->native_ctx) return native_cpu_mprotect(current->mm, addr, len, prot);
     STRACE("mprotect(0x%llx, 0x%llx, 0x%x)", (unsigned long long)addr, (unsigned long long)len, prot);
     if (PGOFFSET(addr) != 0)
         return _EINVAL;
@@ -562,6 +569,7 @@ int_t sys_msync(addr_t UNUSED(addr), dword_t UNUSED(len), int_t UNUSED(flags)) {
 addr_t sys_brk(addr_t new_brk) {
     STRACE("brk(0x%x)", new_brk);
     struct mm *mm = current->mm;
+    if (mm && mm->native_ctx) return native_cpu_brk(mm, new_brk);
     write_wrlock(&mm->mem.lock);
     if (new_brk < mm->start_brk)
         goto out;

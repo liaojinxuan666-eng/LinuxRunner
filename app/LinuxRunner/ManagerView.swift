@@ -1845,6 +1845,8 @@ struct ExecutionEngineView: View {
     @State private var report = LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]
     @State private var mode = LRRuntimeBridge.executionMode()
     @State private var jitOptions = LRRuntimeBridge.jitTuningOptions()
+    @State private var nativeCPUOn = LRRuntimeBridge.nativeCPUEnabled()
+    @State private var nativeStats = LRRuntimeBridge.nativeCPUStatus()
     private let ticker = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var requested = false
     @State private var message: String?
@@ -1890,6 +1892,19 @@ struct ExecutionEngineView: View {
                     Text("JIT Workload & Acceleration")
                 } footer: {
                     Text("Controls which workloads the ARM64 JIT translates natively (shared glibc/Python/desktop libraries via PIC, NEON/FP math, tight loops, and direct block links). Changes apply after restarting LinuxRunner.")
+                }
+                Section {
+                    Toggle("Native ARM64 CPU Passthrough (Beta)", isOn: $nativeCPUOn)
+                        .onChange(of: nativeCPUOn) { LRRuntimeBridge.setNativeCPUEnabled($0); nativeStats = LRRuntimeBridge.nativeCPUStatus() }
+                    LabeledRow("Host RX/RW support", (nativeStats["supported"]?.boolValue ?? false) ? "Ready (TrollStore / JIT)" : "Unavailable")
+                    LabeledRow("Native ARM64 execs", "\(nativeStats["execs"]?.uint64Value ?? 0)")
+                    LabeledRow("Native syscalls", "\(nativeStats["syscalls"]?.uint64Value ?? 0)")
+                    LabeledRow("Patched svc/TLS insns", "\(nativeStats["patched"]?.uint64Value ?? 0)")
+                    LabeledRow("Auto-fallbacks (4 KB / non-ARM64)", "\(nativeStats["fallbacks"]?.uint64Value ?? 0)")
+                } header: {
+                    Text("Native CPU Mode (Debian / Fedora ARM64)")
+                } footer: {
+                    Text("Runs 16 KB-aligned ARM64 PIE binaries directly on Apple Silicon hardware (1:1 instruction passthrough with in-place svc/tpidr_el0 trapping). Incompatible 4 KB or x86_64 binaries automatically fall back to Asbestos JIT.")
                 }
                 if !active && (mode != "interpreter" || (report["debugger"] as? Bool ?? false)) {
                     Section {
@@ -1949,6 +1964,8 @@ struct ExecutionEngineView: View {
         status = LRRuntimeBridge.executionBackendStatus() as? [String: Any] ?? [:]
         report = LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]
         jitOptions = LRRuntimeBridge.jitTuningOptions()
+        nativeCPUOn = LRRuntimeBridge.nativeCPUEnabled()
+        nativeStats = LRRuntimeBridge.nativeCPUStatus()
     }
     private func activate(retryQuarantined: Bool = false) {
         var detail: NSString?

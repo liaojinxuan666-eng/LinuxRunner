@@ -1,4 +1,5 @@
 #import "RuntimeBridge.h"
+#include "kernel/native_cpu.h"
 #include "tools/steamos_image.h"
 NSString *const LRSystemCPUCoresKey = @"LinuxRunnerSystem.cpuCores";
 NSString *const LRSystemMemoryMBKey = @"LinuxRunnerSystem.memoryMB";
@@ -2251,6 +2252,7 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
     // desktop sessions (KDE Plasma / Xorg) do not exhaust memory when JIT is on.
     setenv("ISH_CODE_CAP_MB", lowRAM ? "48" : "96", 0);
     setenv("ISH_CODE_IDLE_FLUSH_S", lowRAM ? "12" : "20", 0);
+    native_cpu_set_enabled([self nativeCPUEnabled]);
 }
 
 static NSString *LRCanonicalLinuxPath(NSString *rawPath) {
@@ -2554,6 +2556,31 @@ static NSString *LRFormatModePermissions(mode_t m) {
     }
     [self logCategory:@"FS" event:[NSString stringWithFormat:@"cloned root %@ -> %@", sourceRoot, newRoot]];
     return newRoot;
+}
+
+static NSString *const LRNativeCPUEnabledKey = @"LinuxRunnerNativeCPUEnabled";
+
++ (BOOL)nativeCPUEnabled {
+    return [NSUserDefaults.standardUserDefaults boolForKey:LRNativeCPUEnabledKey];
+}
+
++ (void)setNativeCPUEnabled:(BOOL)enabled {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:LRNativeCPUEnabledKey];
+    native_cpu_set_enabled(enabled);
+}
+
++ (NSDictionary<NSString *, NSNumber *> *)nativeCPUStatus {
+    uint64_t execs = 0, syscalls = 0, tlsOps = 0, patched = 0, fallbacks = 0;
+    native_cpu_stats(&execs, &syscalls, &tlsOps, &patched, &fallbacks);
+    return @{
+        @"supported": @(native_cpu_is_supported()),
+        @"enabled": @(native_cpu_enabled()),
+        @"execs": @(execs),
+        @"syscalls": @(syscalls),
+        @"tls_ops": @(tlsOps),
+        @"patched": @(patched),
+        @"fallbacks": @(fallbacks),
+    };
 }
 
 #if TARGET_OS_SIMULATOR

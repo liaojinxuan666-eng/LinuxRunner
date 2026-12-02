@@ -1,5 +1,6 @@
 #include <string.h>
 #include "kernel/calls.h"
+#include "kernel/native_cpu.h"
 
 // [T-ish-mem-uaf-user-write] Snapshot task->mem once, under an acquire load,
 // and bail if it's NULL. The do_exit_group safety valve can concurrently
@@ -53,6 +54,7 @@ static int __user_write_mem(struct mem *mem, addr_t addr, const void *buf, size_
 }
 
 int user_read_task(struct task *task, addr_t addr, void *buf, size_t count) {
+    if (task && task->mm && task->mm->native_ctx) return native_cpu_user_read(task->mm, addr, buf, count);
     struct mem *mem = USER_MEM_OR_FAULT(task);
     read_wrlock(&mem->lock);
     int res = __user_read_mem(mem, addr, buf, count);
@@ -65,6 +67,7 @@ int user_read(addr_t addr, void *buf, size_t count) {
 }
 
 int user_write_task(struct task *task, addr_t addr, const void *buf, size_t count) {
+    if (task && task->mm && task->mm->native_ctx) return native_cpu_user_write(task->mm, addr, buf, count);
     struct mem *mem = USER_MEM_OR_FAULT(task);
     read_wrlock(&mem->lock);
     int res = __user_write_mem(mem, addr, buf, count, false);
@@ -73,6 +76,7 @@ int user_write_task(struct task *task, addr_t addr, const void *buf, size_t coun
 }
 
 int user_write_task_ptrace(struct task *task, addr_t addr, const void *buf, size_t count) {
+    if (task && task->mm && task->mm->native_ctx) return native_cpu_user_write(task->mm, addr, buf, count);
     struct mem *mem = USER_MEM_OR_FAULT(task);
     read_wrlock(&mem->lock);
     int res = __user_write_mem(mem, addr, buf, count, true);
@@ -85,6 +89,7 @@ int user_write(addr_t addr, const void *buf, size_t count) {
 }
 
 int user_read_string(addr_t addr, char *buf, size_t max) {
+    if (current && current->mm && current->mm->native_ctx) return native_cpu_user_read_string(current->mm, addr, buf, max);
     if (addr == 0)
         return 1;
     struct mem *mem = USER_MEM_OR_FAULT(current);
