@@ -43,7 +43,7 @@ int native_cpu_user_write(struct mm *mm, addr_t addr, const void *buf, size_t co
 int native_cpu_user_read_string(struct mm *mm, addr_t addr, char *buf, size_t max);
 
 addr_t native_cpu_mmap(struct mm *mm, addr_t addr, uint64_t len,
-                       dword_t prot, dword_t flags, fd_t fd_no, qword_t offset);
+                       dword_t prot, dword_t flags, sdword_t fd_no, qword_t offset);
 int_t native_cpu_munmap(struct mm *mm, addr_t addr, addr_t len);
 int_t native_cpu_mprotect(struct mm *mm, addr_t addr, addr_t len, int_t prot);
 addr_t native_cpu_brk(struct mm *mm, addr_t new_brk);
@@ -73,7 +73,7 @@ static inline int native_cpu_user_read_string(struct mm *mm, addr_t addr, char *
     (void)mm; (void)addr; (void)buf; (void)max; return 1;
 }
 static inline addr_t native_cpu_mmap(struct mm *mm, addr_t addr, uint64_t len,
-                                     dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
+                                     dword_t prot, dword_t flags, sdword_t fd_no, qword_t offset) {
     (void)mm; (void)addr; (void)len; (void)prot; (void)flags; (void)fd_no; (void)offset;
     return (addr_t)-38;
 }

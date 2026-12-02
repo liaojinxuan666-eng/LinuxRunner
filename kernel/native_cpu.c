@@ -1,7 +1,19 @@
-#include "kernel/native_cpu.h"
+#if defined(GUEST_ARM64) && defined(__aarch64__) && defined(__APPLE__)
+#include <errno.h>
+#include <libkern/OSCacheControl.h>
+#include <mach/mach.h>
+#include <mach/vm_map.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <sys/ucontext.h>
+#include <unistd.h>
+#endif
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include "kernel/native_cpu.h"
 
 static _Atomic bool g_native_cpu_enabled = false;
 static _Atomic uint64_t g_stat_execs = 0;
@@ -29,16 +41,6 @@ void native_cpu_stats(uint64_t *execs, uint64_t *syscalls, uint64_t *tls_ops,
 
 #if defined(GUEST_ARM64) && defined(__aarch64__) && defined(__APPLE__)
 
-#include <errno.h>
-#include <libkern/OSCacheControl.h>
-#include <mach/mach.h>
-#include <mach/vm_map.h>
-#include <pthread.h>
-#include <setjmp.h>
-#include <signal.h>
-#include <sys/mman.h>
-#include <sys/ucontext.h>
-#include <unistd.h>
 
 #include "debug.h"
 #include "emu/interrupt.h"
@@ -102,7 +104,7 @@ struct native_cpu_regs {
     __uint128_t v[32];       // 0x110..0x300
 } __attribute__((aligned(16)));
 
-extern void native_cpu_enter(struct native_cpu_regs *regs) __attribute__((noreturn));
+extern _Noreturn void native_cpu_enter(struct native_cpu_regs *regs);
 
 static __thread bool tls_native_in_guest = false;
 static __thread sigjmp_buf tls_native_resume_env;
@@ -777,7 +779,7 @@ int native_cpu_run_to_interrupt(struct cpu_state *cpu) {
 }
 
 addr_t native_cpu_mmap(struct mm *mm, addr_t addr, uint64_t len,
-                       dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
+                       dword_t prot, dword_t flags, sdword_t fd_no, qword_t offset) {
     struct native_cpu_mm *nc = (struct native_cpu_mm *)mm->native_ctx;
     if (!nc || len == 0) return _EINVAL;
     size_t aligned = (size_t)HOST_PAGE_UP(len);
