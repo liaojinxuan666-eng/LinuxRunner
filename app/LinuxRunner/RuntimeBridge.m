@@ -2247,11 +2247,11 @@ static NSString *const LRJITTuningPrefix = @"LinuxRunnerJITTuning.";
     setenv("ISH_JIT_LOOP", [opts[@"loop"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_LINK", [opts[@"link"] boolValue] ? "1" : "0", 1);
     setenv("ISH_JIT_PIN", [opts[@"pin"] boolValue] ? "1" : "0", 1);
-    setenv("ISH_JIT_HOT_THRESHOLD", [opts[@"hot_filter"] boolValue] ? (lowRAM ? "8" : "4") : "0", 1);
-    // Keep asbestos per-process translation cache bounded on 4 GB iPhones so
-    // desktop sessions (KDE Plasma / Xorg) do not exhaust memory when JIT is on.
-    setenv("ISH_CODE_CAP_MB", lowRAM ? "48" : "96", 0);
-    setenv("ISH_CODE_IDLE_FLUSH_S", lowRAM ? "12" : "20", 0);
+    setenv("ISH_JIT_HOT_THRESHOLD", [opts[@"hot_filter"] boolValue] ? (lowRAM ? "12" : "4") : "0", 1);
+    // Keep asbestos per-process translation cache tightly bounded on 4 GB iPhones so
+    // multi-process desktop sessions (KDE Plasma / Xorg) do not hit iOS Jetsam OOM.
+    setenv("ISH_CODE_CAP_MB", lowRAM ? "20" : "96", 0);
+    setenv("ISH_CODE_IDLE_FLUSH_S", lowRAM ? "6" : "20", 0);
     native_cpu_set_enabled([self nativeCPUEnabled]);
 }
 

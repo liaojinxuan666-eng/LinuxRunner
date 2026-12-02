@@ -407,26 +407,65 @@ static bool native_find_range(struct native_cpu_mm *nc, addr_t addr, size_t coun
     return false;
 }
 
+static bool native_find_chunk(struct native_cpu_mm *nc, uintptr_t start, size_t remaining,
+                              uintptr_t *host_ptr_out, size_t *chunk_out, bool for_write) {
+    if (nc->brk_base && start >= nc->brk_base && start < nc->brk_limit) {
+        size_t avail = nc->brk_limit - start;
+        *host_ptr_out = start;
+        *chunk_out = remaining < avail ? remaining : avail;
+        return true;
+    }
+    for (size_t i = 0; i < nc->vma_count; i++) {
+        struct native_vma *v = &nc->vmas[i];
+        if (start >= v->rx_base && start < v->rx_base + v->size) {
+            size_t off = start - v->rx_base;
+            size_t avail = v->size - off;
+            *host_ptr_out = for_write ? (v->rw_base + off) : (v->rx_base + off);
+            *chunk_out = remaining < avail ? remaining : avail;
+            return true;
+        }
+    }
+    return false;
+}
+
 int native_cpu_user_read(struct mm *mm, addr_t addr, void *buf, size_t count) {
     struct native_cpu_mm *nc = (struct native_cpu_mm *)mm->native_ctx;
     if (!nc) return 1;
+    if (count == 0) return 0;
     pthread_mutex_lock(&nc->lock);
-    uintptr_t src = 0;
-    bool ok = native_find_range(nc, addr, count, &src, false);
-    if (ok && count > 0) memcpy(buf, (const void *)src, count);
+    size_t done = 0;
+    while (done < count) {
+        uintptr_t src = 0;
+        size_t chunk = 0;
+        if (!native_find_chunk(nc, (uintptr_t)addr + done, count - done, &src, &chunk, false)) {
+            pthread_mutex_unlock(&nc->lock);
+            return 1;
+        }
+        memcpy((char *)buf + done, (const void *)src, chunk);
+        done += chunk;
+    }
     pthread_mutex_unlock(&nc->lock);
-    return ok ? 0 : 1;
+    return 0;
 }
 
 int native_cpu_user_write(struct mm *mm, addr_t addr, const void *buf, size_t count) {
     struct native_cpu_mm *nc = (struct native_cpu_mm *)mm->native_ctx;
     if (!nc) return 1;
+    if (count == 0) return 0;
     pthread_mutex_lock(&nc->lock);
-    uintptr_t dst = 0;
-    bool ok = native_find_range(nc, addr, count, &dst, true);
-    if (ok && count > 0) memcpy((void *)dst, buf, count);
+    size_t done = 0;
+    while (done < count) {
+        uintptr_t dst = 0;
+        size_t chunk = 0;
+        if (!native_find_chunk(nc, (uintptr_t)addr + done, count - done, &dst, &chunk, true)) {
+            pthread_mutex_unlock(&nc->lock);
+            return 1;
+        }
+        memcpy((void *)dst, (const char *)buf + done, chunk);
+        done += chunk;
+    }
     pthread_mutex_unlock(&nc->lock);
-    return ok ? 0 : 1;
+    return 0;
 }
 
 int native_cpu_user_read_string(struct mm *mm, addr_t addr, char *buf, size_t max) {
@@ -553,6 +592,10 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
     if (!native_cpu_enabled() || !native_cpu_is_supported()) {
         return NATIVE_CPU_FALLBACK;
     }
+    // Keep PID 1 init on Asbestos for guaranteed session supervision stability.
+    if (current && current->pid <= 1) {
+        return NATIVE_CPU_FALLBACK;
+    }
 
     struct elf_header64 eh;
     if (fd->ops->pread(fd, &eh, sizeof(eh), 0) != (ssize_t)sizeof(eh)) {
@@ -674,6 +717,10 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
     uintptr_t random_addr = sp;
     arc4random_buf((void *)random_addr, 16);
 
+    sp -= 8;
+    uintptr_t platform_addr = sp;
+    memcpy((void *)platform_addr, "aarch64", 8);
+
     size_t file_len = strlen(file) + 1;
     sp -= file_len;
     uintptr_t execfn_addr = sp;
@@ -719,6 +766,9 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
         AX_EUID,   euid,
         AX_GID,    current->gid,
         AX_EGID,   egid,
+        AX_PLATFORM, platform_addr,
+        AX_HWCAP,  0x1fbULL,
+        AX_CLKTCK, 100,
         AX_SECURE, secure ? 1 : 0,
         AX_RANDOM, random_addr,
         AX_EXECFN, execfn_addr,
@@ -806,8 +856,22 @@ addr_t native_cpu_mmap(struct mm *mm, addr_t addr, uint64_t len,
                     memset((void *)rw_dst, 0, aligned);
                 }
                 if (host_prot & PROT_EXEC) {
-                    native_cpu_patch_code((uint32_t *)rw_dst, (void *)target, aligned);
-                    mprotect((void *)target, aligned, PROT_READ | PROT_EXEC);
+                    vm_address_t rw_alias = 0;
+                    vm_prot_t cur = 0, max = 0;
+                    if (!v->dual_mapped &&
+                        vm_remap(mach_task_self(), &rw_alias, aligned, 0, VM_FLAGS_ANYWHERE,
+                                 mach_task_self(), (vm_address_t)target, false, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS) {
+                        native_cpu_patch_code((uint32_t *)rw_alias, (void *)target, aligned);
+                        int mp = mprotect((void *)target, aligned, PROT_READ | PROT_EXEC);
+                        munmap((void *)rw_alias, aligned);
+                        if (mp != 0) { pthread_mutex_unlock(&nc->lock); return _EACCES; }
+                    } else {
+                        native_cpu_patch_code((uint32_t *)rw_dst, (void *)target, aligned);
+                        if (mprotect((void *)target, aligned, PROT_READ | PROT_EXEC) != 0) {
+                            pthread_mutex_unlock(&nc->lock);
+                            return _EACCES;
+                        }
+                    }
                 }
                 pthread_mutex_unlock(&nc->lock);
                 return target;

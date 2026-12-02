@@ -146,7 +146,7 @@ static int db_exec_oneshot(struct fakefs_db *fs, const char *sql) {
 // operation, so a generation counter invalidates every cached entry whenever
 // the database may have changed: a hit always equals what the database holds.
 // Entries are only used under fs->lock.
-#define FAKEFS_CACHE_SLOTS 16384
+#define FAKEFS_CACHE_SLOTS 8192
 #define FAKEFS_CACHE_PATH 240
 struct fakefs_path_cache_entry {
     uint64_t generation;   // 0: empty
@@ -501,9 +501,9 @@ int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
     uint64_t phys_mem = 0;
     size_t phys_len = sizeof(phys_mem);
     if (sysctlbyname("hw.memsize", &phys_mem, &phys_len, NULL, 0) == 0 && phys_mem > 0) {
-        if (phys_mem <= 4ULL * 1024 * 1024 * 1024) {
-            mmap_pragma = "pragma mmap_size=67108864";        // 64 MB on <= 4 GB devices
-            cache_pragma = "pragma cache_size=-16384";        // 16 MB page cache
+        if (phys_mem <= 4500000000ULL) {
+            mmap_pragma = "pragma mmap_size=33554432";        // 32 MB on <= 4 GB devices
+            cache_pragma = "pragma cache_size=-8192";         // 8 MB page cache
         } else if (phys_mem >= 7ULL * 1024 * 1024 * 1024) {
             mmap_pragma = "pragma mmap_size=268435456";       // 256 MB on >= 8 GB devices
             cache_pragma = "pragma cache_size=-49152";        // 48 MB page cache

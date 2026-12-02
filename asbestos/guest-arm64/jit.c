@@ -108,7 +108,7 @@ static size_t jit_region_size(void) {
     size_t len = sizeof(phys_mem);
     if (sysctlbyname("hw.memsize", &phys_mem, &len, NULL, 0) == 0 && phys_mem > 0) {
         if (phys_mem <= 4500000000ULL) {
-            sz = (32u << 20);  // 32 MB on <= 4 GB iPhones (prevents OOM under desktop + JIT)
+            sz = (24u << 20);  // 24 MB on <= 4 GB iPhones (prevents OOM under KDE desktop + JIT)
         } else if (phys_mem <= 6500000000ULL) {
             sz = (64u << 20);  // 64 MB on 6 GB devices
         }

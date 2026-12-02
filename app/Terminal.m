@@ -324,7 +324,7 @@ static NSMapTable<NSUUID *, Terminal *> *terminalsByUUID;
     @synchronized (self) {
         tty = self->_tty;
     }
-    if (tty == NULL || input == nil)
+    if (tty == NULL || input == nil || input.length == 0 || input.bytes == NULL)
         return;
 #if !ISH_LINUX
     tty_input(tty, input.bytes, input.length, 0);
