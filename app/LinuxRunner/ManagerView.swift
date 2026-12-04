@@ -115,7 +115,12 @@ import Darwin
         logs = LRRuntimeBridge.logLines()
         // A rootfs can contain hundreds of thousands of files. Its storage
         // accounting must not compete with an interactive Linux GUI.
-        guard !graphicalForeground, !measuringStorage, Date().timeIntervalSince(lastStorageMeasurement) >= 30 else { return }; measuringStorage = true
+        // A full walk of a NixOS store is hundreds of thousands of files: every
+        // 30 s kept the CPU busy in the background (iOS CPU-usage report on an
+        // iPhone 15 Pro). Every 5 minutes, and never while a distribution is
+        // being installed (the walk would race the extraction).
+        guard !graphicalForeground, !measuringStorage, !UserDefaults.standard.bool(forKey: "InstallerActive"),
+              Date().timeIntervalSince(lastStorageMeasurement) >= 300 else { return }; measuringStorage = true
         let items = environments.map { ($0.id, LRRuntimeBridge.rootURL($0.rootfsName), LRRuntimeBridge.exchangeURL($0.rootfsName)) }
         let generation = storageGeneration
         storageMeasurement = Task.detached(priority: .background) { [weak self] in
@@ -388,13 +393,16 @@ struct ManagerView: View {
     @State private var confirmStopDesktop = false
     @State private var startingRuntime = false
     @State private var showTaskManager = false
+    /// Startup recovery: why Linux was not started (safe mode) or why it stopped.
+    @State private var recoveryReason: String? = LRRuntimeBridge.safeModeReason()
     @State private var autoStartRuntime = LRRuntimeBridge.autoStart()
     @AppStorage("LinuxRunner.developerMode") private var developerMode = false
     @AppStorage("LinuxRunner.keepScreenAwake") private var keepScreenAwake = true
     @AppStorage(BackgroundRunner.defaultsKey) private var keepRunningInBackground = false
     @ObservedObject private var backgroundRunner = BackgroundRunner.shared
+    @ObservedObject private var updates = UpdateChecker.shared
     @AppStorage("LinuxRunner.experimentalMemoryPCFusion") private var memoryPCFusion = true
-    @AppStorage("LinuxRunner.appearance") private var appearance = "system"
+    @AppStorage("LinuxRunner.appearance") private var appearance = "dark"
     // One shared timer: a publisher stored on the view struct is rebuilt with
     // every re-render and its subscription was being dropped.
     private static let sharedSessionTimer = Timer.publish(every: 3, on: .main, in: .common).autoconnect()
@@ -422,19 +430,22 @@ struct ManagerView: View {
 
     var body: some View {
         TabView(selection: $selectedTab) {
-            LRNavigationContainer { home }
+            NavigationView { home }.navigationViewStyle(.stack)
                 .tabItem { Label("Home", systemImage: "house") }.tag(0)
-            LRNavigationContainer { distributions }
+            NavigationView { distributions }.navigationViewStyle(.stack)
                 .tabItem { Label("Distributions", systemImage: "square.stack.3d.up") }.tag(1)
-            LRNavigationContainer { preferences }
+            NavigationView { preferences }.navigationViewStyle(.stack)
                 .tabItem { Label("Settings", systemImage: "slider.horizontal.3") }.tag(3)
         }
         .overlay(alignment: .bottom) { InstallProgressCard() }
-        .accentColor(LRDesign.cobalt)
+        .accentColor(Color(red: 0.36, green: 0.68, blue: 0.98))
         .preferredColorScheme(appearance == "system" ? nil : appearance == "light" ? .light : .dark)
         .onAppear {
             LongTaskCenter.shared.start()
             InstallScreensaver.shared.start()
+            // Settings › JIT › Enable at Launch (built-in helper), after the UI is up.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { BuiltInJIT.shared.enableAtLaunchIfConfigured() }
+            IPhoneBridge.shared.start()   // the `iphone` command in Linux
             desktopSummary = LRRuntimeBridge.desktopSessionSummary()
             // First launch without Linux, or setup waiting for its relaunch/account step.
             // Once per launch, so "Later" is respected.
@@ -467,6 +478,13 @@ struct ManagerView: View {
             Button("Stop", role: .destructive) { LRRuntimeBridge.stopDesktopSession(); desktopSummary = LRRuntimeBridge.desktopSessionSummary() }
         } message: { Text("Save documents first. This closes applications owned by the desktop; persistent files and the terminal environment remain.") }
         .fullScreenCover(item: $graphical, onDismiss: { desktopSummary = LRRuntimeBridge.desktopSessionSummary() }) { request in NativeController(controller: presentedController(request)) }
+        .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LinuxRunnerRuntimeHalted"))) { _ in
+            let halt = LRRuntimeBridge.lastHalt() ?? [:]
+            let status = (halt["status"] as? Int) ?? 0
+            let how = status & 0x7f != 0 ? "was ended by signal \(status & 0x7f)" : "exited with status \((status >> 8) & 255)"
+            recoveryReason = "\(halt["name"] as? String ?? "Linux") stopped: its init \(how). LinuxRunner stays open; close and reopen it to start Linux again."
+            manager.refresh()
+        }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("LinuxRunnerLaunchGraphicalApplication"))) { note in
             // Modes (Arcadia): open an application inside the desktop.
             guard LRRuntimeBridge.isRunning(), let info = note.userInfo, let executable = info["executable"] as? String else { return }
@@ -536,24 +554,19 @@ struct ManagerView: View {
         startingRuntime = true
         // Yield once so the native loading state can be drawn before the
         // existing serialized boot path initializes the runtime.
-        Task.detached(priority: .userInitiated) {
+        DispatchQueue.main.async {
             let result = LRRuntimeBridge.startRuntime()
-            let running = LRRuntimeBridge.isRunning()
-            let status = LRRuntimeBridge.runtimeStatus()
-            let summary = LRRuntimeBridge.desktopSessionSummary()
-            await MainActor.run {
-                if running {
-                    if terminal.sessionTerminalUUID == nil {
-                        terminal.loadViewIfNeeded()
-                        terminal.startNewSession()
-                    }
-                } else {
-                    manager.error = "Runtime initialization failed (\(result)). " + status
+            if LRRuntimeBridge.isRunning() {
+                if terminal.sessionTerminalUUID == nil {
+                    terminal.loadViewIfNeeded()
+                    terminal.startNewSession()
                 }
-                startingRuntime = false
-                desktopSummary = summary
-                manager.refresh()
+            } else {
+                manager.error = "Runtime initialization failed (\(result)). " + LRRuntimeBridge.runtimeStatus()
             }
+            startingRuntime = false
+            desktopSummary = LRRuntimeBridge.desktopSessionSummary()
+            manager.refresh()
         }
     }
     /// Desktop state as the session reports it: Ready only after the window
@@ -575,37 +588,43 @@ struct ManagerView: View {
                     Spacer()
                     HomeStatus(phase: desktopPhase, open: LRRuntimeBridge.isRunning() ? openDesktop : nil, stop: desktopAlive ? { confirmStopDesktop = true } : nil)
                 }
-                DesktopPreviewCard(
-                    phase: desktopPhase,
-                    stateText: desktopSummary["state"] as? String ?? "",
-                    primaryTitle: LRRuntimeBridge.isRunning() ? (desktopAlive ? "Resume Desktop" : "Open Desktop") : (startingRuntime ? "Starting…" : "Start Linux"),
-                    isBusy: startingRuntime,
-                    open: LRRuntimeBridge.isRunning() ? openDesktop : startRuntime,
-                    openTerminal: activeEnvironment.map { env in { openTerminal(env) } }
-                )
+                DesktopPreviewCard(phase: desktopPhase, stateText: desktopSummary["state"] as? String ?? "", open: LRRuntimeBridge.isRunning() ? openDesktop : startRuntime)
+                primaryAction
+                if let reason = recoveryReason {
+                    RecoveryCard(reason: reason, halted: LRRuntimeBridge.runtimeHalted(), canStart: LRRuntimeBridge.canStartRuntime(),
+                                 environments: manager.environments.map { ($0.name, $0.rootfsName) }, next: LRRuntimeBridge.nextRootName(),
+                                 start: { LRRuntimeBridge.clearSafeMode(); recoveryReason = nil; startRuntime() },
+                                 choose: { root in LRRuntimeBridge.setNextRootName(root); manager.refresh() },
+                                 manage: activeEnvironment.map { AnyView(environmentDetail($0)) },
+                                 showDiagnostics: { diagnostics = true },
+                                 dismiss: { LRRuntimeBridge.clearSafeMode(); recoveryReason = nil })
+                }
                 if let warning = desktopUserWarning {
                     Label(warning, systemImage: "person.crop.circle.badge.exclamationmark").font(.footnote).foregroundColor(.orange)
-                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.orange.opacity(0.12)))
+                        .padding(12).frame(maxWidth: .infinity, alignment: .leading).background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.orange.opacity(0.12)))
                 }
-                HStack(spacing: 12) {
-                    NavigationLink(destination: AppStoreView(manager: manager, run: run)) { HomeTile(title: "App Store", symbol: "bag", colors: [LRDesign.cobalt], large: true) }
+                HStack(spacing: 14) {
+                    homeTile("Terminal", "terminal.fill", [.gray, .black], large: true, enabled: activeEnvironment != nil) { if let environment = activeEnvironment { openTerminal(environment) } }
+                    NavigationLink(destination: AppStoreView(manager: manager, run: run)) { HomeTile(title: "App Store", symbol: "bag.fill", colors: [.blue, .indigo], large: true) }
                         .buttonStyle(HomeTileStyle()).disabled(activeEnvironment == nil).accessibilityIdentifier("App Store")
-                    NavigationLink(destination: ModesView()) { HomeTile(title: "Modes", symbol: "sparkles", colors: [LRDesign.cobalt], large: true) }
-                        .buttonStyle(HomeTileStyle()).accessibilityIdentifier("Modes")
                 }
-                HStack(spacing: 12) {
-                    NavigationLink(destination: SystemResourcesView()) { HomeTile(title: "CPU & Memory", symbol: "memorychip", colors: [.secondary], large: true) }
+                // System tools, as large cards with Terminal and App Store.
+                HStack(spacing: 14) {
+                    NavigationLink(destination: SystemResourcesView()) { HomeTile(title: "CPU & Memory", symbol: "memorychip.fill", colors: [.purple, .indigo], large: true) }
                         .buttonStyle(HomeTileStyle()).accessibilityIdentifier("CPU & Memory")
-                    homeTile("Task Manager", "waveform.path.ecg", [.secondary], large: true, enabled: LRRuntimeBridge.isRunning()) { showTaskManager = true }
+                    homeTile("Task Manager", "chart.line.uptrend.xyaxis", [.yellow, .orange], large: true, enabled: LRRuntimeBridge.isRunning()) { showTaskManager = true }
                 }
                 .fullScreenCover(isPresented: $showTaskManager) { TaskManagerView() }
-                HStack(alignment: .top, spacing: 10) {
+                // A plain row, not a LazyVGrid: navigation links inside lazily
+                // recycled grid cells stop responding after repeated push/pop
+                // (the whole row "froze" going GPU -> back -> Devices).
+                HStack(alignment: .top, spacing: 14) {
                     if let environment = activeEnvironment {
-                        NavigationLink(destination: files(environment)) { HomeTile(title: "Files", symbol: "folder", colors: [LRDesign.cobalt]) }.buttonStyle(HomeTileStyle())
-                    } else { HomeTile(title: "Files", symbol: "folder", colors: [.secondary]).opacity(0.4) }
-                    NavigationLink(destination: GraphicsSettingsView()) { HomeTile(title: "GPU", symbol: "cpu", colors: [gpuInUse ? .green : .secondary], badge: gpuInUse) }.buttonStyle(HomeTileStyle())
-                    NavigationLink(destination: DevicesView()) { HomeTile(title: "Devices", symbol: "cable.connector", colors: [.secondary]) }.buttonStyle(HomeTileStyle())
-                    NavigationLink(destination: GuestCrashListView()) { HomeTile(title: "Diagnostics", symbol: "stethoscope", colors: [.secondary]) }.buttonStyle(HomeTileStyle())
+                        NavigationLink(destination: files(environment)) { HomeTile(title: "Files", symbol: "folder.fill", colors: [.cyan, .blue]) }.buttonStyle(HomeTileStyle())
+                    } else { HomeTile(title: "Files", symbol: "folder.fill", colors: [.cyan, .blue]).opacity(0.4) }
+                    NavigationLink(destination: GraphicsSettingsView()) { HomeTile(title: "GPU", symbol: "cpu.fill", colors: [.green, .teal], badge: gpuInUse) }.buttonStyle(HomeTileStyle())
+                    NavigationLink(destination: DevicesView()) { HomeTile(title: "Devices", symbol: "cable.connector", colors: [.orange, .red]) }.buttonStyle(HomeTileStyle())
+                    NavigationLink(destination: GuestCrashListView()) { HomeTile(title: "Diagnostics", symbol: "stethoscope", colors: [.pink, .purple]) }.buttonStyle(HomeTileStyle())
                 }
                 HomeTasks(center: LongTaskCenter.shared)
                 if !LRRuntimeBridge.isRunning() && !startingRuntime {
@@ -756,6 +775,15 @@ struct ManagerView: View {
                 NavigationLink(destination: ExecutionEngineView()) { SettingsLabel("Execution Engine / JIT", "bolt.fill", .yellow) }
                 NavigationLink(destination: GraphicsSettingsView()) { SettingsLabel("Graphics", "cpu.fill", .green) }
                 NavigationLink(destination: SystemResourcesView()) { SettingsLabel("CPU & Memory", "speedometer", .indigo) }
+                if LRRuntimeBridge.jitCompiledIn() {
+                    NavigationLink(destination: ExecutionEngineView()) {
+                        HStack {
+                            SettingsLabel("JIT", "bolt.fill", .yellow)
+                            Spacer()
+                            Text(JITPresentation(report: LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]).state.title).font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
             }
             Section("Input & Controls") {
                 NavigationLink(destination: TerminalSettingsView()) { SettingsLabel("Terminal & Keyboard", "keyboard.fill", .gray) }
@@ -775,7 +803,7 @@ struct ManagerView: View {
                 Toggle(isOn: $developerMode) { SettingsLabel("Developer Mode", "hammer.fill", .gray) }
                 if developerMode {
                     Toggle(isOn: $autoStartRuntime) { SettingsLabel("Start Runtime on Launch", "power", .green) }.onChange(of: autoStartRuntime) { UserDefaults.standard.set($0, forKey: "LinuxRunnerRuntimeAutoStart") }
-                    NavigationLink(destination: ExecutionEngineView()) { SettingsLabel("Execution Engine / StikDebug", "bolt.fill", .yellow) }
+                    NavigationLink(destination: ExecutionEngineView()) { SettingsLabel("Execution Engine (JIT)", "bolt.fill", .yellow) }
                     Toggle(isOn: $memoryPCFusion) { SettingsLabel("Memory Dispatch Fusion", "memorychip.fill", .teal) }
                     Button { diagnostics = true } label: { SettingsLabel("Runtime Diagnostics", "stethoscope", .pink) }.foregroundColor(.primary)
                     Button(action: openGUITest) { SettingsLabel("Standalone GUI Test", "rectangle.dashed", .gray) }.foregroundColor(.primary).disabled(!LRRuntimeBridge.isRunning())
@@ -784,9 +812,20 @@ struct ManagerView: View {
                 if developerMode { Text("Memory Dispatch Fusion: on by default from build 884. Applies after fully closing and reopening LinuxRunner. Uses the same Asbestos engine with fewer dispatch steps per memory access (Mac: Python and Node startup 4-5% faster, ABI suites and browser tests pass). Turn off to restore the previous memory dispatch path if an app misbehaves.") }
             }
             Section("About") {
+                NavigationLink(destination: UpdatesView()) {
+                    HStack {
+                        SettingsLabel("Updates", "arrow.down.circle.fill", .blue)
+                        Spacer()
+                        if updates.updateAvailable {
+                            Text(updates.release?.version ?? "New").font(.caption.weight(.semibold)).foregroundColor(.white)
+                                .padding(.horizontal, 8).padding(.vertical, 3).background(Capsule().fill(Color.red))
+                        }
+                    }
+                }
                 NavigationLink(destination: LinuxRunnerAboutView()) { SettingsLabel("About LinuxRunner", "info.circle.fill", .blue) }
             }
         }.listStyle(.insetGrouped).navigationTitle("Settings")
+        .onAppear { updates.checkIfDue() }
     }
     private func openTerminal(_ environment: LinuxEnvironment) {
         guard manager.active(environment) else { return }
@@ -1000,112 +1039,25 @@ final class NativeContainer: UIViewController {
 struct TerminalScreen: View {
     let controller: TerminalViewController
     @Environment(\.dismiss) private var dismiss
-    @State private var showQuickAppearance = false
-    @State private var showSettings = false
-    @State private var fontSize: Double = UserPreferences.shared().fontSize.doubleValue
-    @AppStorage("LinuxRunnerTerminal.trueBlack") private var trueBlack = true
-
     private var distributionName: String {
         let root = LRRuntimeBridge.activeRootName()
         let catalog = try? EnvironmentCatalog.read(LRRuntimeBridge.catalogURL())
         return catalog?.environments.first(where: { $0.rootfsName == root })?.name ?? "Linux"
     }
-
     var body: some View {
+        // Minimal chrome: true black and one blue Done (font size is in Settings).
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                HStack(spacing: 7) {
-                    Circle().fill(Color.green).frame(width: 7, height: 7)
-                    Text(distributionName)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                }
-                .padding(.horizontal, 11).padding(.vertical, 6)
-                .background(Capsule().fill(.ultraThinMaterial))
-
-                Spacer()
-
-                HStack(spacing: 4) {
-                    Button { showQuickAppearance.toggle() } label: {
-                        Image(systemName: "textformat.size")
-                            .font(.footnote.weight(.semibold))
-                            .frame(width: 30, height: 28)
-                    }
-                    .popover(isPresented: $showQuickAppearance) { quickAppearancePopover }
-                    .accessibilityLabel("Font Size and Appearance")
-
-                    Button { showSettings = true } label: {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.footnote.weight(.semibold))
-                            .frame(width: 30, height: 28)
-                    }
-                    .accessibilityLabel("Terminal Settings")
-
-                    Divider().frame(height: 14).padding(.horizontal, 2)
-
-                    Button("Done") { dismiss() }
-                        .font(.footnote.weight(.semibold))
-                        .foregroundColor(LRDesign.cobalt)
-                        .padding(.horizontal, 8)
-                }
-                .foregroundColor(.primary)
-                .padding(.horizontal, 6).padding(.vertical, 3)
-                .background(Capsule().fill(.ultraThinMaterial))
-            }
-            .padding(.horizontal, 12).padding(.vertical, 6)
-
-            NativeController(controller: controller)
-        }
-        .background(Color.black.ignoresSafeArea())
-        .sheet(isPresented: $showSettings) {
-            LRNavigationContainer {
-                TerminalSettingsView()
-                    .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { showSettings = false } } }
-            }
-        }
-        .onAppear {
-            currentTerminalViewController = controller
-            fontSize = UserPreferences.shared().fontSize.doubleValue
-        }
-        .onDisappear {
-            if currentTerminalViewController === controller { currentTerminalViewController = nil }
-        }
-    }
-
-    private var quickAppearancePopover: some View {
-        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("Font Size").font(.subheadline.weight(.semibold))
                 Spacer()
-                Text("\(Int(fontSize)) pt").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                Button("Done") { dismiss() }.font(.body.weight(.semibold)).foregroundColor(.accentColor)
             }
-            HStack(spacing: 12) {
-                Button { adjustFont(-1) } label: { Image(systemName: "minus").frame(width: 36, height: 32) }
-                    .buttonStyle(.bordered)
-                Slider(value: $fontSize, in: 9...28, step: 1)
-                    .onChange(of: fontSize) { _ in applyFontSize() }
-                Button { adjustFont(1) } label: { Image(systemName: "plus").frame(width: 36, height: 32) }
-                    .buttonStyle(.bordered)
-            }
-            Toggle("OLED True Black", isOn: $trueBlack)
-                .font(.subheadline)
-                .onChange(of: trueBlack) { _ in
-                    let prefs = UserPreferences.shared()
-                    prefs.fontSize = prefs.fontSize
-                }
-        }
-        .padding(16)
-        .frame(width: 260)
-    }
-
-    private func adjustFont(_ delta: Double) {
-        fontSize = min(28, max(9, fontSize + delta))
-        applyFontSize()
-    }
-
-    private func applyFontSize() {
-        UserPreferences.shared().fontSize = NSNumber(value: fontSize)
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            NativeController(controller: controller)
+        }.background(Color.black.ignoresSafeArea())
+         .onAppear { currentTerminalViewController = controller }
+         .onDisappear {
+             if currentTerminalViewController === controller { currentTerminalViewController = nil }
+         }
     }
 }
 
@@ -1839,6 +1791,55 @@ struct StorageManagementView: View {
     }
 }
 
+/// User-facing JIT state, derived only from the runtime's report (which is
+/// "JIT Active" only after generated code ran and guest code was installed).
+struct JITPresentation {
+    enum State { case off, setupRequired, available, activating, active, unavailable, failed
+        var title: String {
+            switch self {
+            case .off: return "Off"
+            case .setupRequired: return "Setup Required"
+            case .available: return "Available"
+            case .activating: return "Activating"
+            case .active: return "Active"
+            case .unavailable: return "Unavailable"
+            case .failed: return "Failed"
+            }
+        }
+        var symbol: String {
+            switch self {
+            case .active: return "bolt.fill"
+            case .available, .activating: return "bolt"
+            case .setupRequired: return "wrench.and.screwdriver.fill"
+            case .unavailable, .failed: return "exclamationmark.triangle.fill"
+            case .off: return "cpu"
+            }
+        }
+        var colors: [Color] {
+            switch self {
+            case .active: return [.yellow, .orange]
+            case .available, .activating: return [.blue, .indigo]
+            case .setupRequired: return [.gray, .blue]
+            case .unavailable, .failed: return [.orange, .red]
+            case .off: return [.gray, .secondary]
+            }
+        }
+    }
+    let report: [String: Any]
+    var activating = false
+    var state: State {
+        guard report["compiled"] as? Bool ?? false else { return .unavailable }
+        switch report["state"] as? String {
+        case "JIT Active", "JIT Initializing": return .active
+        case "JIT Failed": return .failed
+        case "JIT Unavailable": return activating ? .activating : .unavailable
+        case "JIT Available": return activating ? .activating : .available
+        case "Interpreter Active": return .off
+        default: return activating ? .activating : .setupRequired
+        }
+    }
+}
+
 struct ExecutionEngineView: View {
     @State private var confirmJITRetry = false
     @State private var status = LRRuntimeBridge.executionBackendStatus() as? [String: Any] ?? [:]
@@ -1850,80 +1851,42 @@ struct ExecutionEngineView: View {
     private let ticker = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
     @State private var requested = false
     @State private var message: String?
+    @State private var copied = false
+    @ObservedObject private var builtIn = BuiltInJIT.shared
+    @ObservedObject private var pairing = OnDevicePairing.shared
+    @State private var importingPairing = false
+    private var builtInReady: Bool { BuiltInJIT.unavailableReason == nil && builtIn.hasPairingFile }
     private var compiled: Bool { status["compiled"] as? Bool ?? false }
     private var active: Bool { (status["active"] as? String) == "jit" }
+    private var presentation: JITPresentation { JITPresentation(report: report, activating: requested || builtIn.busy == "Enabling") }
+    private var stikDebugInstalled: Bool { URL(string: "stikdebug://").map(UIApplication.shared.canOpenURL) ?? false }
+    private var vpnInstalled: Bool { URL(string: "localdevvpn://").map(UIApplication.shared.canOpenURL) ?? false }
+    private var debugger: Bool { report["debugger"] as? Bool ?? false }
+    private var txm: Bool { report["txm"] as? Bool ?? false }
+
     var body: some View {
-        List {
-            Section {
-                HStack {
-                    Image(systemName: jitStateIcon).foregroundColor(jitStateColor)
-                    Text(report["state"] as? String ?? "Interpreter Active").bold()
-                }
-                Text(report["detail"] as? String ?? "").font(.footnote).foregroundColor(.secondary)
+        ScrollView {
+            VStack(spacing: 16) {
+                hero
                 if compiled {
-                    LabeledRow("Running", active ? "ARM64 JIT (with interpreter for untranslated code)" : "ARM64 Interpreter")
-                    LabeledRow("Debugger attached", (report["debugger"] as? Bool ?? false) ? "Yes" : "No")
-                    LabeledRow("Guest blocks translated", "\((report["blocks"] as? NSNumber)?.uint64Value ?? 0)")
-                    LabeledRow("Native code", "\((report["code_kb"] as? NSNumber)?.uint64Value ?? 0) KB")
-                    LabeledRow("Cold blocks filtered", "\((report["cold_skipped"] as? NSNumber)?.uint64Value ?? 0)")
-                    LabeledRow("iOS", report["os"] as? String ?? "")
+                    if presentation.state != .active { activationCard }
+                    builtInCard
+                    if !builtInReady && (presentation.state == .setupRequired || presentation.state == .unavailable || presentation.state == .failed) { setupCard }
+                    modeCard
+                    jitTuningCard
+                    nativeCPUCard
+                    detailsCard
+                } else {
+                    infoCard("This build is interpreter-only. The JIT-capable LinuxRunner build adds activation here; the interpreter remains available there too.")
                 }
-            } header: { Text("JIT Status") } footer: {
-                Text("JIT Active is shown only after LinuxRunner ran test code in its JIT region and installed translated guest code that the runtime now executes. StikDebug reporting that JIT was assigned is not enough on its own.")
+                compatibilityCard
             }
-            if compiled {
-                Section {
-                    Picker("Mode", selection: $mode) {
-                        Text("Interpreter").tag("interpreter")
-                        Text("Automatic").tag("automatic")
-                        Text("JIT").tag("jit")
-                    }.onChange(of: mode) { LRRuntimeBridge.setExecutionMode($0) }
-                } footer: {
-                    Text("Interpreter always works. Automatic and JIT start the JIT only after iOS allows it — LinuxRunner launched or attached by StikDebug — and otherwise keep the interpreter. The active backend above is what actually runs.")
-                }
-                Section {
-                    jitToggle("Cross-Process PIC Code Sharing", key: "pic")
-                    jitToggle("SIMD & Floating-Point Translation", key: "simd")
-                    jitToggle("Hot Loop Register Promotion", key: "loop")
-                    jitToggle("Direct Block Chaining", key: "link")
-                    jitToggle("Guest Register Pinning", key: "pin")
-                    jitToggle("Tiered Hot-Block I-Cache Filter", key: "hot_filter")
-                } header: {
-                    Text("JIT Workload & Acceleration")
-                } footer: {
-                    Text("Controls which workloads the ARM64 JIT translates natively (shared glibc/Python/desktop libraries via PIC, NEON/FP math, tight loops, and direct block links). Changes apply after restarting LinuxRunner.")
-                }
-                Section {
-                    Toggle("Native ARM64 CPU Passthrough (Beta)", isOn: $nativeCPUOn)
-                        .onChange(of: nativeCPUOn) { LRRuntimeBridge.setNativeCPUEnabled($0); nativeStats = LRRuntimeBridge.nativeCPUStatus() }
-                    LabeledRow("Host RX/RW support", (nativeStats["supported"]?.boolValue ?? false) ? "Ready (TrollStore / JIT)" : "Unavailable")
-                    LabeledRow("Native ARM64 execs", "\(nativeStats["execs"]?.uint64Value ?? 0)")
-                    LabeledRow("Native syscalls", "\(nativeStats["syscalls"]?.uint64Value ?? 0)")
-                    LabeledRow("Patched svc/TLS insns", "\(nativeStats["patched"]?.uint64Value ?? 0)")
-                    LabeledRow("Auto-fallbacks (4 KB / non-ARM64)", "\(nativeStats["fallbacks"]?.uint64Value ?? 0)")
-                } header: {
-                    Text("Native CPU Mode (Debian / Fedora ARM64)")
-                } footer: {
-                    Text("Runs 16 KB-aligned ARM64 PIE binaries directly on Apple Silicon hardware (1:1 instruction passthrough with in-place svc/tpidr_el0 trapping). Incompatible 4 KB or x86_64 binaries automatically fall back to Asbestos JIT.")
-                }
-                if !active && (mode != "interpreter" || (report["debugger"] as? Bool ?? false)) {
-                    Section {
-                        Button("Attach with StikDebug") { requestAttachment() }
-                        Button("Activate JIT Now") {
-                            if report["activationQuarantined"] as? Bool == true { confirmJITRetry = true }
-                            else { activate() }
-                        }
-                        if let message { Text(message).font(.footnote).foregroundColor(.orange) }
-                    } footer: {
-                        Text(LRRuntimeBridge.requiresPreparedJITRegion()
-                             ? "This device needs StikDebug's universal.js script. Tap Attach with StikDebug (it asks for the script), return here, and LinuxRunner prepares its code region while StikDebug stays attached; Activate JIT Now retries safely at any time."
-                             : "StikDebug attaches and detaches; return here and LinuxRunner checks whether iOS now allows its code region.")
-                    }
-                }
-            } else {
-                Section { Text("This build is interpreter-only. The JIT-capable LinuxRunner build adds the JIT option here; the interpreter remains the default there too.").font(.footnote) }
-            }
-        }.navigationTitle("Execution Engine")
+            .padding(.horizontal, 20).padding(.vertical, 12).padding(.bottom, 96)
+            .animation(.easeOut(duration: 0.2), value: presentation.state.title)
+            .animation(.spring(response: 0.35, dampingFraction: 0.85), value: pairing.phase)
+        }
+        .background(Color(.systemGroupedBackground).ignoresSafeArea())
+        .navigationTitle("JIT").navigationBarTitleDisplayMode(.inline)
         .alert("Retry JIT Activation?", isPresented: $confirmJITRetry) {
             Button("Cancel", role: .cancel) { }
             Button("Retry JIT") { activate(retryQuarantined: true) }
@@ -1931,26 +1894,317 @@ struct ExecutionEngineView: View {
             Text("An earlier activation ended before verification. Save your Linux work first: another attempt may close LinuxRunner. This retries the method for this iOS version once; automatic retries remain blocked if it fails again.")
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            if requested { requested = false; activate() } else { refresh() }
+            if requested { activateWhenAttached() } else { refresh() }
         }
         .onReceive(ticker) { _ in refresh() }
-    }
-    private var jitStateIcon: String {
-        switch report["state"] as? String {
-        case "JIT Active": return "bolt.fill"
-        case "JIT Initializing", "JIT Available": return "bolt"
-        case "JIT Failed", "JIT Unavailable": return "exclamationmark.triangle"
-        case "Waiting for JIT Authorization": return "hourglass"
-        default: return "cpu"
+        .fileImporter(isPresented: $importingPairing, allowedContentTypes: [.propertyList, .xml, .data]) { result in
+            switch result {
+            case .success(let url):
+                do { try builtIn.importPairing(from: url) } catch { builtIn.lastOK = false; builtIn.lastMessage = error.localizedDescription }
+            case .failure(let error): builtIn.lastOK = false; builtIn.lastMessage = error.localizedDescription
+            }
         }
     }
-    private var jitStateColor: Color {
-        switch report["state"] as? String {
-        case "JIT Active": return .green
-        case "JIT Failed", "JIT Unavailable": return .orange
-        default: return .secondary
+
+    // MARK: Cards
+
+    private var hero: some View {
+        let state = presentation.state
+        return VStack(spacing: 10) {
+            LRIconTile(symbol: state.symbol, colors: state.colors, size: 60)
+            Text(state == .active ? "JIT Active" : "JIT \(state.title)").font(.title3.weight(.semibold))
+            Text(heroDetail).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
+            if compiled {
+                HStack(spacing: 20) {
+                    metric("Running", active ? "JIT" : "Interpreter")
+                    metric("Debugger", debugger ? "Attached" : "None")
+                    metric("Translated", "\((report["blocks"] as? NSNumber)?.uint64Value ?? 0)")
+                }.padding(.top, 4)
+            }
+        }
+        .padding(20).frame(maxWidth: .infinity)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+    private var heroDetail: String {
+        switch presentation.state {
+        case .active: return (report["state"] as? String) == "JIT Initializing"
+            ? "The code region is verified. Guest code is translated as soon as Linux runs." : "LinuxRunner runs translated ARM64 code; code it cannot translate stays on the interpreter."
+        case .available: return "A debugger is attached. Tap Activate JIT to verify and start it."
+        case .activating: return builtIn.busy != nil ? "Enabling JIT inside LinuxRunner…" : "Waiting for StikDebug. Return to LinuxRunner when it says JIT was enabled."
+        case .setupRequired: return builtInReady ? "Ready to enable. Connect LocalDevVPN, then tap Enable JIT." : "JIT needs a one-time setup: a pairing file and LocalDevVPN. The interpreter keeps working meanwhile."
+        case .unavailable: return "JIT could not be enabled. The interpreter is running."
+        case .failed: return "A previous activation ended LinuxRunner, so automatic attempts are paused."
+        case .off: return "The interpreter is selected. Choose Automatic below to use the JIT when iOS allows it."
         }
     }
+    private func metric(_ label: String, _ value: String) -> some View {
+        VStack(spacing: 2) { Text(label).font(.caption).foregroundStyle(.secondary); Text(value).font(.subheadline.weight(.semibold).monospacedDigit()) }
+    }
+
+    private var activationCard: some View {
+        card("Activate", symbol: "bolt.circle.fill", colors: [.yellow, .orange]) {
+            if builtInReady {
+                Button { enableBuiltIn() } label: {
+                    HStack(spacing: 8) {
+                        if builtIn.busy != nil { ProgressView().tint(.white) }
+                        Label(builtIn.busy == "Enabling" ? "Enabling…" : "Enable JIT", systemImage: "bolt.fill").font(.body.weight(.semibold))
+                    }.frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent).tint(.orange)
+                .disabled(builtIn.busy != nil)
+                if stikDebugInstalled { Button("Use StikDebug Instead") { requestAttachment() }.font(.footnote).frame(maxWidth: .infinity) }
+            } else {
+                Button { requestAttachment() } label: {
+                    Label(debugger ? "Activate JIT" : "Activate with StikDebug", systemImage: "bolt.fill").font(.body.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent).tint(.orange)
+                .disabled(presentation.state == .activating)
+            }
+            Button("Check Again") {
+                if report["activationQuarantined"] as? Bool == true { confirmJITRetry = true } else { activate() }
+            }
+            .frame(maxWidth: .infinity)
+            if let message { Label(message, systemImage: "info.circle").font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            Text(txm
+                 ? "This device needs StikDebug's universal.js script. LinuxRunner asks StikDebug for it, then prepares its code region while StikDebug stays attached."
+                 : "StikDebug attaches to LinuxRunner and detaches; LinuxRunner then checks that iOS allows its code region.")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var builtInCard: some View {
+        card("Built-in JIT", symbol: "bolt.badge.checkmark.fill", colors: [.orange, .pink]) {
+            if let reason = BuiltInJIT.unavailableReason {
+                Text(reason).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Enables JIT inside LinuxRunner, without opening another app. It needs this iPhone's pairing file once and LocalDevVPN connected while it enables JIT.")
+                    .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                step(1, "Pair with this \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")", done: builtIn.hasPairingFile, detail: builtIn.hasPairingFile
+                     ? "Paired. The pairing stays on this device."
+                     : OnDevicePairing.isSupported
+                        ? "Pair right here: no computer needed."
+                        : "Pairing on the device needs iOS 27. Make a pairing file once on a computer (jitterbugpair or iloader, or export it from SideStore) and import it.")
+                pairingPanel
+                step(2, "LocalDevVPN", done: nil, detail: vpnInstalled ? "Installed. Connect it (on Wi-Fi) before enabling JIT." : "Install LocalDevVPN from the App Store and connect it. iOS's developer services are reached through it; nothing leaves the iPhone.")
+                if vpnInstalled, let url = URL(string: "localdevvpn://enable") {
+                    Button { UIApplication.shared.open(url) } label: { Label("Open LocalDevVPN", systemImage: "network.badge.shield.half.filled").frame(maxWidth: .infinity, minHeight: 36) }.buttonStyle(.bordered)
+                }
+                step(3, "Developer Mode", done: nil, detail: "Settings › Privacy & Security › Developer Mode, if iOS shows it.")
+                step(4, "Check and enable", done: presentation.state == .active, detail: "Check Setup mounts Apple's Developer Disk Image the first time (a download of about 20 MB). Enable JIT then attaches and LinuxRunner verifies JIT itself.")
+                HStack(spacing: 10) {
+                    Button { builtIn.prepare() } label: {
+                        HStack(spacing: 6) { if builtIn.busy == "Preparing" { ProgressView() }; Text("Check Setup") }.frame(maxWidth: .infinity, minHeight: 36)
+                    }.buttonStyle(.bordered).disabled(!builtIn.hasPairingFile || builtIn.busy != nil)
+                    Button { enableBuiltIn() } label: { Text("Enable JIT").frame(maxWidth: .infinity, minHeight: 36) }
+                        .buttonStyle(.borderedProminent).tint(.orange).disabled(!builtIn.hasPairingFile || builtIn.busy != nil || presentation.state == .active)
+                }
+                if let text = builtIn.lastMessage {
+                    Label(text, systemImage: builtIn.lastOK ? "checkmark.circle.fill" : (builtIn.busy != nil ? "hourglass" : "exclamationmark.triangle.fill"))
+                        .font(.footnote).foregroundStyle(builtIn.lastOK ? .green : (builtIn.busy != nil ? .secondary : .orange)).fixedSize(horizontal: false, vertical: true)
+                }
+                Toggle(isOn: Binding(get: { builtIn.automatic }, set: { builtIn.automatic = $0 })) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Enable at Launch").font(.subheadline.weight(.medium))
+                        Text("When LocalDevVPN is connected, JIT is enabled each time LinuxRunner opens.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.tint(.orange).disabled(!builtIn.hasPairingFile)
+            }
+        }
+    }
+    @ViewBuilder private var pairingPanel: some View {
+        switch pairing.phase {
+        case .waiting, .pin:
+            VStack(spacing: 12) {
+                if case .pin(let code) = pairing.phase {
+                    Text("Enter this code in Settings").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        ForEach(Array(code.enumerated()), id: \.offset) { _, digit in
+                            Text(String(digit)).font(.system(size: 30, weight: .bold, design: .rounded).monospacedDigit())
+                                .frame(width: 40, height: 52)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(.tertiarySystemGroupedBackground)))
+                        }
+                    }
+                    .accessibilityElement(children: .ignore).accessibilityLabel("Pairing code \(code)")
+                    Button { UIPasteboard.general.string = code } label: { Label("Copy Code", systemImage: "doc.on.doc").font(.footnote) }
+                } else {
+                    ProgressView()
+                    Text("Waiting for Settings").font(.subheadline.weight(.medium))
+                }
+                VStack(alignment: .leading, spacing: 6) {
+                    pairingInstruction("1", "Open Settings › Privacy & Security › Developer Mode.")
+                    pairingInstruction("2", "Tap Pair Device and choose LinuxRunner.")
+                    pairingInstruction("3", "Type the code shown here. LinuxRunner saves the pairing by itself.")
+                }
+                HStack(spacing: 10) {
+                    if let settings = URL(string: UIApplication.openSettingsURLString) {
+                        Button { UIApplication.shared.open(settings) } label: { Label("Open Settings", systemImage: "gear").frame(maxWidth: .infinity, minHeight: 36) }.buttonStyle(.borderedProminent).tint(.orange)
+                    }
+                    Button("Cancel", role: .cancel) { pairing.cancel() }.buttonStyle(.bordered)
+                }
+            }
+            .padding(14).frame(maxWidth: .infinity)
+            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color.orange.opacity(0.08)))
+            .transition(.opacity.combined(with: .scale(scale: 0.97)))
+        default:
+            VStack(spacing: 8) {
+                if case .paired(let device) = pairing.phase {
+                    Label("Paired with \(device)", systemImage: "checkmark.seal.fill").font(.footnote.weight(.semibold)).foregroundStyle(.green)
+                }
+                if case .failed(let reason) = pairing.phase {
+                    Label(reason, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 10) {
+                    if OnDevicePairing.isSupported {
+                        Button { pairing.start() } label: { Label(builtIn.hasPairingFile ? "Pair Again" : "Pair on This Device", systemImage: "link.badge.plus").frame(maxWidth: .infinity, minHeight: 36) }
+                            .buttonStyle(.borderedProminent).tint(builtIn.hasPairingFile ? .gray : .orange)
+                    }
+                    Button { importingPairing = true } label: { Label(OnDevicePairing.isSupported ? "Import" : (builtIn.hasPairingFile ? "Replace File" : "Import Pairing File"), systemImage: "doc.badge.plus").frame(maxWidth: .infinity, minHeight: 36) }
+                        .buttonStyle(.bordered)
+                    if builtIn.hasPairingFile { Button(role: .destructive) { builtIn.removePairing() } label: { Image(systemName: "trash").frame(minHeight: 36) }.buttonStyle(.bordered).accessibilityLabel("Remove pairing") }
+                }
+            }
+        }
+    }
+    private func pairingInstruction(_ number: String, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(number).font(.caption.weight(.bold)).foregroundColor(.white).frame(width: 18, height: 18).background(Circle().fill(Color.orange))
+            Text(text).font(.footnote).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    private func enableBuiltIn() {
+        if mode == "interpreter" { mode = "automatic"; LRRuntimeBridge.setExecutionMode(mode) }
+        message = nil
+        builtIn.enable { ok, detail in message = ok ? nil : detail; refresh() }
+    }
+
+    private var setupCard: some View {
+        card("Or Use StikDebug", symbol: "list.number", colors: [.blue, .indigo]) {
+            step(1, "Install StikDebug", done: stikDebugInstalled, detail: "Free, from stikdebug.xyz. It enables JIT for apps on your iPhone without a jailbreak.")
+            step(2, "Turn on Developer Mode", done: nil, detail: "Settings › Privacy & Security › Developer Mode. iOS restarts once.")
+            step(3, "Import the pairing file in StikDebug", done: nil, detail: "Created once on a computer (StikDebug explains how). It stays on the iPhone.")
+            step(4, "Connect LocalDevVPN", done: vpnInstalled ? nil : false, detail: "StikDebug talks to iOS through this local VPN on Wi-Fi. Nothing leaves the iPhone.")
+            step(5, "Tap Activate with StikDebug", done: presentation.state == .active, detail: txm ? "StikDebug asks to use universal.js: allow it." : "Return to LinuxRunner when StikDebug finishes.")
+            if !stikDebugInstalled, let url = URL(string: "https://stikdebug.xyz") {
+                Link(destination: url) { Label("Get StikDebug", systemImage: "safari").frame(maxWidth: .infinity, minHeight: 40) }.buttonStyle(.bordered)
+            }
+        }
+    }
+    private func step(_ number: Int, _ title: String, done: Bool?, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            ZStack {
+                Circle().fill(done == true ? Color.green : Color(.tertiarySystemGroupedBackground)).frame(width: 26, height: 26)
+                if done == true { Image(systemName: "checkmark").font(.caption.weight(.bold)).foregroundColor(.white) }
+                else { Text("\(number)").font(.caption.weight(.semibold)) }
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.subheadline.weight(.medium))
+                Text(detail).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var modeCard: some View {
+        card("Automatic Activation", symbol: "gearshape.2.fill", colors: [.indigo, .purple]) {
+            Picker("Mode", selection: $mode) {
+                Text("Interpreter").tag("interpreter")
+                Text("Automatic").tag("automatic")
+                Text("JIT").tag("jit")
+            }
+            .pickerStyle(.segmented)
+            .onChange(of: mode) { LRRuntimeBridge.setExecutionMode($0); refresh() }
+            Text("Automatic checks each time you return to LinuxRunner and starts the JIT once iOS allows it; until then the interpreter runs. Interpreter never uses the JIT.")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var detailsCard: some View {
+        card("Diagnostics", symbol: "stethoscope", colors: [.pink, .red]) {
+            row("Runtime state", report["state"] as? String ?? "")
+            row("Native code", "\((report["code_kb"] as? NSNumber)?.uint64Value ?? 0) KB")
+            row("Native segments", "\((report["segments"] as? NSNumber)?.uint64Value ?? 0)")
+            row("Method", txm ? "Prepared region (TXM, universal.js)" : "Classic (debugger-assisted)")
+            row("StikDebug", stikDebugInstalled ? "Installed" : "Not found")
+            row("Built-in helper", BuiltInJIT.unavailableReason == nil ? (builtIn.hasPairingFile ? "Ready" : "Needs pairing file") : "Unavailable")
+            row("iOS", report["os"] as? String ?? "")
+            Text(report["detail"] as? String ?? "").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Button { UIPasteboard.general.string = diagnosticsText; copied = true } label: {
+                Label(copied ? "Copied" : "Copy Diagnostics", systemImage: copied ? "checkmark" : "doc.on.doc").font(.footnote)
+            }
+        }
+    }
+    private var diagnosticsText: String {
+        (["LinuxRunner JIT diagnostics", "App: \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?") (\(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"))",
+          "Device: \(Self.machine)", "StikDebug installed: \(stikDebugInstalled)", "Built-in helper: \(BuiltInJIT.unavailableReason ?? "available") pairing=\(builtIn.hasPairingFile)", "Built-in last: \(builtIn.lastMessage ?? "-")", "LocalDevVPN installed: \(vpnInstalled)"]
+         + report.keys.sorted().map { "\($0): \(report[$0] ?? "")" }).joined(separator: "\n")
+    }
+    private static var machine: String {
+        var info = utsname(); uname(&info)
+        return withUnsafeBytes(of: &info.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    private var compatibilityCard: some View {
+        card("Compatibility", symbol: "iphone.gen3", colors: [.teal, .green]) {
+            Text("JIT works on the iOS versions StikDebug supports; on iOS 26 and later, newer devices use its universal.js script. It needs Wi-Fi with LocalDevVPN while activating; once active it lasts until LinuxRunner is closed. The JIT translates guest code to native ARM64 and falls back to the interpreter for anything it does not handle, so programs behave the same either way. Measured speed-ups depend on the workload.")
+                .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+    private func infoCard(_ text: String) -> some View {
+        Text(text).font(.footnote).foregroundStyle(.secondary).padding(16).frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+    private func card<Content: View>(_ title: String, symbol: String, colors: [Color], @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) { LRIconTile(symbol: symbol, colors: colors); Text(title).font(.headline) }
+            content()
+        }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack { Text(label).foregroundStyle(.secondary); Spacer(); Text(value).multilineTextAlignment(.trailing) }.font(.footnote)
+    }
+
+    // MARK: Actions
+
+    private var jitTuningCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("JIT Workload & I-Cache").font(.subheadline.weight(.semibold))
+            jitToggle("Cross-Process PIC Code Sharing", key: "pic")
+            jitToggle("SIMD & Floating-Point Translation", key: "simd")
+            jitToggle("Hot Loop Register Promotion", key: "loop")
+            jitToggle("Direct Block Chaining", key: "link")
+            jitToggle("Guest Register Pinning", key: "pin")
+            jitToggle("Tiered Hot-Block I-Cache Filter", key: "hot_filter")
+            HStack {
+                Text("Cold blocks filtered").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Text("\((report["cold_skipped"] as? NSNumber)?.uint64Value ?? 0)").font(.caption.monospaced()).foregroundStyle(.secondary)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+
+    private var nativeCPUCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Native ARM64 CPU (Debian / Fedora)").font(.subheadline.weight(.semibold))
+            Toggle("Native ARM64 Passthrough (Beta)", isOn: $nativeCPUOn)
+                .font(.subheadline)
+                .onChange(of: nativeCPUOn) { LRRuntimeBridge.setNativeCPUEnabled($0); nativeStats = LRRuntimeBridge.nativeCPUStatus() }
+            VStack(spacing: 6) {
+                LabeledRow("Host RX/RW", (nativeStats["supported"]?.boolValue ?? false) ? "Ready" : "Unavailable")
+                LabeledRow("Native execs", "\(nativeStats["execs"]?.uint64Value ?? 0)")
+                LabeledRow("Native syscalls", "\(nativeStats["syscalls"]?.uint64Value ?? 0)")
+                LabeledRow("Patched svc/TLS", "\(nativeStats["patched"]?.uint64Value ?? 0)")
+                LabeledRow("Auto-fallbacks", "\(nativeStats["fallbacks"]?.uint64Value ?? 0)")
+            }.font(.caption)
+            Text("Runs 16 KB-aligned ARM64 binaries directly on Apple Silicon. Fork-heavy shells (sh/bash/su) and 4 KB/x86_64 binaries automatically stay on Asbestos JIT.")
+                .font(.caption2).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+
     private func jitToggle(_ title: String, key: String) -> some View {
         Toggle(title, isOn: Binding(
             get: { jitOptions[key]?.boolValue ?? true },
@@ -1958,8 +2212,9 @@ struct ExecutionEngineView: View {
                 LRRuntimeBridge.setJITTuningOption(key, enabled: value)
                 jitOptions = LRRuntimeBridge.jitTuningOptions()
             }
-        ))
+        )).font(.subheadline)
     }
+
     private func refresh() {
         status = LRRuntimeBridge.executionBackendStatus() as? [String: Any] ?? [:]
         report = LRRuntimeBridge.jitStatusReport() as? [String: Any] ?? [:]
@@ -1974,12 +2229,33 @@ struct ExecutionEngineView: View {
         message = ok ? nil : detail as String?
         refresh()
     }
+    /// Back from StikDebug: its script may still be connecting. On TXM devices
+    /// the region request is made only once a debugger is attached (polled for
+    /// up to 30 s); asking earlier finds nobody to answer it.
+    private func activateWhenAttached() {
+        guard txm || LRRuntimeBridge.requiresPreparedJITRegion() else { activate(); requested = false; return }
+        let started = Date()
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { timer in
+            Task { @MainActor in
+                guard requested else { timer.invalidate(); return }
+                if LRRuntimeBridge.debuggerAttached() {
+                    timer.invalidate(); activate(); requested = false
+                } else if Date().timeIntervalSince(started) > 30 {
+                    timer.invalidate(); requested = false
+                    message = "StikDebug did not stay attached to LinuxRunner. In StikDebug, check that LocalDevVPN is connected and its pairing file is current, then tap Use StikDebug Instead again (LinuxRunner sends StikDebug the universal.js script itself)."
+                    refresh()
+                }
+            }
+        }
+    }
     private func requestAttachment() {
+        // Already attached (or Classic permission still valid): verify directly.
+        if debugger && !txm { activate(); return }
         guard let url = LRRuntimeBridge.stikDebugRequestURL(), UIApplication.shared.canOpenURL(url) else {
-            message = "StikDebug is not installed or not set up. Install it, pair this device, then try again."
+            message = "StikDebug is not installed. Follow the setup steps below, then try again."
             return
         }
-        requested = true
+        requested = true; message = nil
         LRRuntimeBridge.logCategory("JIT", event: "StikDebug attachment requested")
         UIApplication.shared.open(url, options: [:]) { opened in if !opened { requested = false; message = "StikDebug could not be opened." } }
     }
@@ -2350,10 +2626,8 @@ private struct NetworkDiagnosticsView: View {
                         proxyStatus = error.localizedDescription
                     }
                 }
-                if let proxyStatus {
-                    Text(proxyStatus).font(.caption).foregroundColor(.green)
-                }
-            } header: { Text("iOS System Proxy") } footer: { Text("Automatically synced on launch to /etc/profile.d/linuxrunner-proxy.sh and APT so curl, git, and apt inherit your iPhone proxy settings.") }
+                if let proxyStatus { Text(proxyStatus).font(.caption).foregroundColor(.green) }
+            } header: { Text("iOS System Proxy") } footer: { Text("Automatically synced on launch to /etc/profile.d/linuxrunner-proxy.sh and APT.") }
             Section {
                 HStack { Text("System path"); Spacer(); Text(network.status).foregroundStyle(.secondary) }
                 HStack { Text("Connection"); Spacer(); Text(network.connection).foregroundStyle(.secondary) }
@@ -2551,8 +2825,6 @@ private struct TerminalSettingsView: View {
     @State private var controlSpace = false
     @State private var hideExtraKeys = false
     @AppStorage("LinuxRunnerTerminal.sharpness") private var sharpness = "sharp"
-    @AppStorage("LinuxRunnerTerminal.trueBlack") private var trueBlack = true
-    @State private var fontFamily = "JetBrainsMono Nerd Font Mono"
     var body: some View {
         Form {
             Section {
@@ -2561,17 +2833,8 @@ private struct TerminalSettingsView: View {
                     .onChange(of: sharpness) { _ in prefs.fontSize = prefs.fontSize }
             } footer: { Text("Sharp draws terminal text at the screen's full resolution. Battery Saver uses one pixel per point, as earlier versions did on iPhone: lighter, but blurry on Retina screens.") }
             Section("Appearance") {
-                Picker("Font", selection: $fontFamily) {
-                    Text("JetBrains Mono (Default)").tag("\"JetBrainsMono Nerd Font Mono\", \"FiraCode Nerd Font Mono\", ui-monospace, \"SFMono-Regular\", Menlo, Monaco, monospace")
-                    Text("JetBrains Mono Nerd").tag("JetBrainsMono Nerd Font Mono")
-                    Text("Fira Code Nerd").tag("FiraCode Nerd Font Mono")
-                    Text("System Monospace").tag("ui-monospace")
-                }
-                .onChange(of: fontFamily) { prefs.fontFamily = $0 }
                 Stepper(value: $fontSize, in: 8...32, step: 1) { HStack { Text("Font Size"); Spacer(); Text("\(Int(fontSize)) pt").foregroundStyle(.secondary) } }
                     .onChange(of: fontSize) { prefs.fontSize = NSNumber(value: $0) }
-                Toggle("OLED True Black", isOn: $trueBlack)
-                    .onChange(of: trueBlack) { _ in prefs.fontSize = prefs.fontSize }
                 Picker("Cursor", selection: $cursor) { Text("Block").tag(0); Text("Bar").tag(1); Text("Underline").tag(2) }
                     .onChange(of: cursor) { if let v = CursorStyle(rawValue: $0) { prefs.cursorStyle = v } }
                 Toggle("Blinking Cursor", isOn: $blink).onChange(of: blink) { prefs.blinkCursor = $0 }
@@ -2589,8 +2852,6 @@ private struct TerminalSettingsView: View {
         }
         .navigationTitle("Terminal & Keyboard")
         .onAppear {
-                        let currentFont: String = prefs.fontFamily
-            fontFamily = currentFont.isEmpty ? "JetBrainsMono Nerd Font Mono" : currentFont
             fontSize = prefs.fontSize.doubleValue; cursor = prefs.cursorStyle.rawValue; blink = prefs.blinkCursor; scheme = prefs.colorScheme.rawValue
             capsLock = prefs.capsLockMapping.rawValue; optionEscape = prefs.optionMapping == OptionMapEsc; backtickEscape = prefs.backtickMapEscape
             controlSpace = prefs.overrideControlSpace; hideExtraKeys = prefs.hideExtraKeysWithExternalKeyboard
@@ -2690,7 +2951,7 @@ private struct DesktopEnvironmentView: View {
     @State private var pendingInstall: DesktopOption?
     private let distro = DesktopCatalog.activeDistribution()
     // Only desktops this distribution can install and start are listed.
-    private var options: [DesktopOption] { DesktopCatalog.options.filter { DesktopCatalog.unavailableReason($0.id, distro) == nil } }
+    private var options: [DesktopOption] { DesktopCatalog.offered(distro) }
     private var current: DesktopOption { options.first { $0.id == environment } ?? DesktopCatalog.option("linuxrunner") }
     private func isInstalled(_ id: String) -> Bool { installed[id] ?? DesktopCatalog.isInstalled(id) }
 
@@ -2817,6 +3078,9 @@ private struct GraphicsSettingsView: View {
     @AppStorage("LinuxRunnerGraphics.mode") private var mode = "mesa-metal-resident"
     @State private var gpuMode = LRRuntimeBridge.gpuMode()
     @State private var gpu = LRRuntimeBridge.gpuStatus() as? [String: Any] ?? [:]
+    @State private var vulkan = LRRuntimeBridge.vulkanEnabled()
+    @State private var vulkanInstall: String?
+    @State private var vulkanFailure: String?
     @AppStorage("LinuxRunner.developerMode") private var developerMode = false
     @State private var summary: [String: Any] = [:]
     private let refresh = Timer.publish(every: 2, on: .main, in: .common).autoconnect()
@@ -2865,12 +3129,43 @@ private struct GraphicsSettingsView: View {
                     }
                 }
 
-                LRCard(title: "Applications", symbol: "square.stack.3d.up.fill", colors: [.blue, .indigo], value: mode == "mesa" ? "Software" : "GPU") {
+                if LRRuntimeBridge.virglCompiledIn() {
+                    LRCard(title: "Vulkan", symbol: "cube.transparent.fill", colors: [.purple, .pink],
+                           value: !Self.vulkanDistribution ? "Not for this distribution" : !LRRuntimeBridge.vulkanCompiledIn() ? "Unavailable" : LRRuntimeBridge.vulkanActive() ? "Active" : vulkan ? "On" : "Off") {
+                      if !Self.vulkanDistribution {
+                        Text("Vulkan and OpenGL 4.6 (Zink) work with Arch Linux ARM, Manjaro, Fedora, openSUSE and NixOS. \(DesktopCatalog.distributionName(DesktopCatalog.activeDistribution()))'s Mesa does not run them on LinuxRunner yet; its apps keep using GPU (Metal) below.")
+                            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                      } else if !LRRuntimeBridge.vulkanCompiledIn() {
+                        Text("This installation has no Vulkan driver (Frameworks/KosmicKrisp.framework). If you re-signed the app, keep its frameworks when signing.")
+                            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                      } else {
+                        Toggle(isOn: $vulkan) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Vulkan for Linux").font(.body.weight(.semibold))
+                                Text("Venus on KosmicKrisp (Metal 4). Experimental").font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        .onChange(of: vulkan) { LRRuntimeBridge.setVulkanEnabled($0) }
+                        if vulkan != LRRuntimeBridge.vulkanActive() { Label("Takes effect after LinuxRunner restarts", systemImage: "arrow.clockwise.circle.fill").font(.footnote.weight(.medium)).foregroundColor(.orange) }
+                        let status = LRRuntimeBridge.vulkanStatus()
+                        if !status.isEmpty { Text(status).font(.footnote).foregroundStyle(.secondary) }
+                        if let vulkanInstall { Label(vulkanInstall, systemImage: "arrow.down.circle").font(.footnote) }
+                        if let vulkanFailure { Label(vulkanFailure, systemImage: "exclamationmark.triangle.fill").font(.footnote).foregroundColor(.orange) }
+                        LRMoreInfo {
+                            Text("Linux applications get Vulkan through the distribution's own Mesa Venus driver, run on the iPhone GPU by KosmicKrisp (Mesa's Vulkan driver on Metal). With Vulkan (Zink) below, OpenGL applications use it too: OpenGL 4.6 instead of virgl's. Needs Metal 4: an A14 or later GPU and iOS 26. Tested on a Mac; iPhone results are still being collected. If Vulkan does not start, OpenGL keeps working as before.")
+                        }
+                      }
+                    }
+                }
+
+                LRCard(title: "Applications", symbol: "square.stack.3d.up.fill", colors: [.blue, .indigo], value: mode == "mesa" ? "Software" : mode == "zink" ? "Vulkan" : "GPU") {
                     LRChoiceList(choices: [
                         LRChoice(id: "mesa-metal-resident", title: "GPU (Metal)", subtitle: "OpenGL draws run on the GPU; recommended", symbol: "bolt.fill"),
+                    ] + ((LRRuntimeBridge.vulkanActive() && Self.vulkanDistribution) || mode == "zink" ? [LRChoice(id: "zink", title: "Vulkan (Zink)", subtitle: "OpenGL 4.6 through Vulkan on the GPU; experimental", symbol: "cube.transparent.fill")] : []) + [
                         LRChoice(id: "mesa", title: "Software (Mesa)", subtitle: "Every draw on the CPU; for troubleshooting", symbol: "cpu"),
                     ] + (developerMode || mode == "mesa-metal-verify" ? [LRChoice(id: "mesa-metal-verify", title: "Metal Verification", subtitle: "Compares each draw with Mesa; diagnostics only", symbol: "checkmark.seal")] : []),
                     selection: $mode)
+                    .onChange(of: mode) { if $0 == "zink" { installVulkanDriver() } }
                     LRMoreInfo { Text(description + " Applies to the next desktop start and to applications opened from LinuxRunner; browsers keep software rendering.") }
                 }
 
@@ -2893,8 +3188,22 @@ private struct GraphicsSettingsView: View {
         .onAppear { summary = LRRuntimeBridge.graphicsSummary(); gpu = LRRuntimeBridge.gpuStatus() as? [String: Any] ?? [:] }
         .onReceive(refresh) { _ in summary = LRRuntimeBridge.graphicsSummary() }
     }
+    /// Distributions whose Mesa ran Vulkan (Venus) and Zink on LinuxRunner (Mac
+    /// fixtures, docs/development/ZINK_DISTROS_20261129.md). Debian 13's Mesa
+    /// crashes in Zink; the others are untested.
+    static var vulkanDistribution: Bool { ["arch", "manjaro", "fedora", "opensuse", "nixos"].contains(DesktopCatalog.activeDistribution()) }
+    /// Zink needs the distribution's Venus driver; installed once, on choosing it.
+    private func installVulkanDriver() {
+        guard vulkanInstall == nil else { return }
+        vulkanFailure = nil; vulkanInstall = "Installing the Vulkan driver"
+        LRRuntimeBridge.installDesktop("vulkan", progress: { vulkanInstall = $0 }) { error in
+            vulkanInstall = nil
+            if let error { vulkanFailure = "Vulkan driver: " + error.localizedDescription }
+        }
+    }
     private var description: String {
         switch mode {
+        case "zink": return "OpenGL applications use the distribution's Mesa through Zink on Venus Vulkan, drawn by the iPhone GPU through KosmicKrisp. Falls back to GPU (Metal) when Vulkan is off or the driver is missing."
         case "mesa-metal-resident": return "Supported OpenGL draws run on the iPhone GPU through Metal, with images kept on the GPU between draws. Unsupported operations fall back to software Mesa. Tested on Mac with Blender; device results are still being collected."
         case "mesa-metal-verify": return "Development diagnostics: every Metal draw is compared with Mesa. Much slower; use only to investigate rendering differences."
         default: return "All Linux graphics are rendered by Mesa on the CPU. Most compatible; slowest for 3D applications."
@@ -3948,5 +4257,56 @@ private struct ProcessDetailView: View {
                 }
             } message: { Text(confirm == true ? "The process stops immediately without saving." : "The process is asked to quit and may save its state.") }
         }
+    }
+}
+
+
+/// Safe mode / stopped-Linux card on the home screen. A failed distribution
+/// start never locks the user out: Settings and environments stay reachable,
+/// Linux starts only when the user asks, and diagnostics are one tap away.
+private struct RecoveryCard: View {
+    let reason: String
+    let halted: Bool
+    let canStart: Bool
+    let environments: [(String, String)]
+    let next: String?
+    let start: () -> Void
+    let choose: (String) -> Void
+    let manage: AnyView?   // the environment's page: Continue Setup / Repair, Delete (each confirmed there)
+    let showDiagnostics: () -> Void
+    let dismiss: () -> Void
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(halted ? "Linux stopped" : "Safe Mode", systemImage: halted ? "exclamationmark.octagon.fill" : "lifepreserver.fill")
+                .font(.headline).foregroundColor(halted ? .red : .orange)
+            Text(reason).font(.subheadline)
+            Text(halted
+                 ? "LinuxRunner stays open and your files are kept. Close and reopen LinuxRunner to start Linux again. If Linux stopped while starting, the next launch opens in Safe Mode so you can choose another environment first."
+                 : "Linux was not started automatically so you can choose what to do. Your files are kept.")
+                .font(.footnote).foregroundColor(.secondary)
+            if environments.count > 1 {
+                Menu {
+                    ForEach(environments, id: \.1) { item in
+                        Button { choose(item.1) } label: { Label(item.0, systemImage: next == item.1 ? "checkmark" : "circle") }
+                    }
+                } label: {
+                    Label("Start with: " + (environments.first { $0.1 == next }?.0 ?? "current"), systemImage: "arrow.triangle.swap").font(.subheadline)
+                }
+            }
+            if let manage = manage {
+                NavigationLink(destination: manage) { Label("Repair or Reset This Environment", systemImage: "wrench.and.screwdriver").font(.subheadline) }
+            }
+            HStack(spacing: 10) {
+                if canStart && !halted {
+                    Button(action: start) { Label("Start Linux", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
+                }
+                Button(action: showDiagnostics) { Label("Diagnostics", systemImage: "stethoscope") }.buttonStyle(.bordered)
+                Spacer()
+                if !halted { Button("Dismiss", action: dismiss).font(.footnote) }
+            }
+        }
+        .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill((halted ? Color.red : Color.orange).opacity(0.12)))
+        .accessibilityIdentifier("RecoveryCard")
     }
 }

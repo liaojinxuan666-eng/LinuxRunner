@@ -193,7 +193,7 @@ import BackgroundTasks
 
 /// Records the time of the user's last touch anywhere in the app without
 /// taking part in gesture handling (it always fails and never cancels touches).
-private final class ActivityRecognizer: UIGestureRecognizer {
+final class ActivityRecognizer: UIGestureRecognizer {
     var touched: () -> Void = {}
     override init(target: Any?, action: Selector?) {
         super.init(target: target, action: action)
@@ -341,8 +341,6 @@ struct InstallScreensaverView: View {
     /// Call at launch: resumes the session when the user left it enabled.
     @objc func restore() { if enabled { start() } }
 
-    /// Temporarily keeps iOS from suspending active installs/downloads when the
-    /// user has already granted Location permission, without altering their saved preference.
     private var activeTaskBoosts = 0
     func beginTaskBoost() {
         activeTaskBoosts += 1

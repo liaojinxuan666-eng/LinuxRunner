@@ -592,8 +592,17 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
     if (!native_cpu_enabled() || !native_cpu_is_supported()) {
         return NATIVE_CPU_FALLBACK;
     }
-    // Keep PID 1 init on Asbestos for guaranteed session supervision stability.
+    // Keep PID 1 init and fork-heavy shells on Asbestos JIT/interpreter because
+    // single-process iOS cannot fork() two native processes at identical virtual addresses.
     if (current && current->pid <= 1) {
+        return NATIVE_CPU_FALLBACK;
+    }
+    const char *base = strrchr(file, '/');
+    base = base ? base + 1 : file;
+    if (!strcmp(base, "sh") || !strcmp(base, "dash") || !strcmp(base, "bash") ||
+        !strcmp(base, "ash") || !strcmp(base, "zsh") || !strcmp(base, "su") ||
+        !strcmp(base, "login") || !strcmp(base, "sudo") || !strcmp(base, "busybox")) {
+        atomic_fetch_add_explicit(&g_stat_fallbacks, 1, memory_order_relaxed);
         return NATIVE_CPU_FALLBACK;
     }
 
