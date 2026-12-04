@@ -774,13 +774,16 @@ void handle_interrupt(int interrupt) {
         clock_gettime(CLOCK_MONOTONIC, &fault_begin);
         __atomic_add_fetch(&current->diagnostic_faults, 1, __ATOMIC_RELAXED);
         __atomic_store_n(&current->diagnostic_fault_address, cpu->segfault_addr, __ATOMIC_RELAXED);
-        read_wrlock(&current->mem->lock);
-        int fault_access = cpu->segfault_was_write ? MEM_WRITE : MEM_READ;
+        void *ptr = NULL;
+        if (!(current->mm && current->mm->native_ctx)) {
+            read_wrlock(&current->mem->lock);
+            int fault_access = cpu->segfault_was_write ? MEM_WRITE : MEM_READ;
 #ifdef GUEST_ARM64
-        if (cpu->segfault_was_exec) fault_access = MEM_EXEC;
+            if (cpu->segfault_was_exec) fault_access = MEM_EXEC;
 #endif
-        void *ptr = mem_ptr(current->mem, cpu->segfault_addr, fault_access);
-        read_wrunlock(&current->mem->lock);
+            ptr = mem_ptr(current->mem, cpu->segfault_addr, fault_access);
+            read_wrunlock(&current->mem->lock);
+        }
         clock_gettime(CLOCK_MONOTONIC, &fault_end);
         uint64_t fault_ns = (fault_end.tv_sec - fault_begin.tv_sec) * 1000000000ULL +
             fault_end.tv_nsec - fault_begin.tv_nsec;

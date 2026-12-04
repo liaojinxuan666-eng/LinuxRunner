@@ -282,6 +282,7 @@ addr_t sys_mmap2(addr_t addr, dword_t len, dword_t prot, dword_t flags, fd_t fd_
 // ARM64 mmap syscall: offset is passed directly (not shifted like mmap2)
 // and takes 6 direct arguments.
 addr_t sys_mmap64(addr_t addr, addr_t len, dword_t prot, dword_t flags, fd_t fd_no, qword_t offset) {
+    if (current->mm && current->mm->native_ctx) return native_cpu_mmap(current->mm, addr, len, prot, flags, fd_no, offset);
     STRACE("mmap64(0x%llx, 0x%llx, 0x%x, 0x%x, %d, 0x%llx)", (unsigned long long)addr, (unsigned long long)len, prot, flags, fd_no, (unsigned long long)offset);
     // Linux AArch64 mmap takes a byte offset aligned to the guest page size,
     // not the 16KiB host page size. realfs_mmap handles host alignment itself.
