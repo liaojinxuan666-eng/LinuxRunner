@@ -28,6 +28,10 @@ struct fakefs_db {
     // Read transactions open lazily (only when a query misses the caches),
     // and metadata lookups are cached until any write statement runs.
     bool read_pending, in_txn;
+    bool batching, batch_open, op_write;
+    unsigned batch_ops;
+    uint64_t batch_start_ns;
+    sqlite3_stmt *sp_begin, *sp_release, *sp_rollback;
     uint64_t generation;
     struct fakefs_path_cache_entry *path_cache;
     struct fakefs_inode_cache_entry *inode_cache;
@@ -50,6 +54,7 @@ void db_begin_read(struct fakefs_db *fs);
 void db_begin_write(struct fakefs_db *fs);
 void db_commit(struct fakefs_db *fs);
 void db_rollback(struct fakefs_db *fs);
+void fakefs_db_flush_all(void);
 
 bool db_exec(struct fakefs_db *fs, sqlite3_stmt *stmt);
 void db_reset(struct fakefs_db *fs, sqlite3_stmt *stmt);
