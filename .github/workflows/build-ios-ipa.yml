@@ -42,19 +42,25 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
-      - name: Install build dependencies
+      - name: Install build dependencies (Meson, Ninja, CMake, LLD, Rust iOS target)
         run: |
           brew install meson ninja cmake pkg-config lld
           LLD_BIN="$(brew --prefix lld)/bin"
           echo "$LLD_BIN" >> "$GITHUB_PATH"
           ln -sf "$LLD_BIN/ld.lld" /opt/homebrew/bin/ld.lld
           which ld.lld && ld.lld --version
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-apple-ios
 
       - name: Build unsigned IPA
         env:
           LINUXRUNNER_JIT: ${{ (github.event_name != 'workflow_dispatch' || inputs.jit) && 'YES' || 'NO' }}
         run: |
-          chmod +x scripts/build-ipa.sh scripts/bootstrap-macos.sh app/xcode-meson.sh app/xcode-ninja.sh app/xcode-build-arm64.sh
+          chmod +x scripts/*.sh app/xcode-*.sh
           bash scripts/build-ipa.sh --unsigned
 
       - name: Upload LinuxRunner IPA
