@@ -1702,5 +1702,8 @@ int cpu_run_to_interrupt(struct cpu_state *cpu, struct tlb *tlb) {
 }
 
 void cpu_poke(struct cpu_state *cpu) {
-    __atomic_store_n(cpu->poked_ptr, true, __ATOMIC_SEQ_CST);
+    if (cpu == NULL)
+        return;
+    bool *ptr = cpu->poked_ptr ? cpu->poked_ptr : &cpu->_poked;
+    __atomic_store_n(ptr, true, __ATOMIC_SEQ_CST);
 }

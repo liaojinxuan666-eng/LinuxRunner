@@ -805,8 +805,12 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
     free(env_ptrs);
     free(arg_ptrs);
 
-    // Initialize guest CPU state for native entry
+    // Initialize guest CPU state for native entry (preserve host-owned mmu & poked_ptr!)
+    struct mmu *saved_mmu = current->cpu.mmu;
+    bool *saved_poked_ptr = current->cpu.poked_ptr ? current->cpu.poked_ptr : &current->cpu._poked;
     memset(&current->cpu, 0, sizeof(current->cpu));
+    current->cpu.mmu = saved_mmu;
+    current->cpu.poked_ptr = saved_poked_ptr;
     current->cpu.sp = sp;
     current->cpu.pc = interp_fd ? (interp_bias + interp_eh.entry_point) : (main_bias + eh.entry_point);
 
@@ -821,6 +825,10 @@ int native_cpu_exec_try(struct fd *fd, const char *file,
 }
 
 int native_cpu_run_to_interrupt(struct cpu_state *cpu) {
+    if (cpu->poked_ptr == NULL)
+        cpu->poked_ptr = &cpu->_poked;
+    if (__atomic_exchange_n(cpu->poked_ptr, false, __ATOMIC_ACQUIRE))
+        return INT_TIMER;
     int interrupt = sigsetjmp(tls_native_resume_env, 1);
     if (interrupt != 0) {
         tls_native_in_guest = false;
